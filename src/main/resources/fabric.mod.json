@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "clancheck",
+  "version": "${version}",
+  "name": "ClanCheck",
+  "description": "Mod for checking clan names on HolyWorld server",
+  "authors": [Microsoft_Client],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.clancheck.ClanCheckMod"
+    ]
+  },
+  "mixins": [
+    "clancheck.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.15.11",
+    "fabric-api": "*",
+    "minecraft": "~1.20.1",
+    "java": ">=17"
+  }
+}
