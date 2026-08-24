@@ -154,7 +154,7 @@ public class ClanCheckMod implements ClientModInitializer {
                             "§f/clancheck setprovider ollama\n" +
                             "§f/clancheck setprovider <провайдер> <ключ>\n" +
                             "§7  Провайдеры: §fgemini§7, §fopenai§7, §fdeepseek§7, §fopenrouter§7, §follama\n" +
-                            "§f/clancheck setmodel <модель> §7— модель Ollama (по умолч. qwen2.5:3b)\n" +
+                            "§f/clancheck setmodel <модель> §7— модель Ollama (по умолч. qwen2.5:7b)\n" +
                             "§f/clancheck setkey imgbb <ключ> §7— ключ ImgBB\n" +
                             "§f/clancheck status §7— статус мода\n" +
                             "§f/clancheck stop §7— остановить сканирование"

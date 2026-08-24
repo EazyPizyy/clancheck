@@ -19,9 +19,11 @@ public class HandledScreenMixin {
 
     /**
      * Рисуем кнопку поверх GUI только если открыт список кланов.
+     * Инжектимся в drawMouseoverTooltip (перед отрисовкой тултипа),
+     * чтобы тултип не перекрывался кнопкой.
      */
-    @Inject(method = "render", at = @At("TAIL"))
-    private void onRender(DrawContext context, int mouseX, int mouseY, float delta, CallbackInfo ci) {
+    @Inject(method = "drawMouseoverTooltip", at = @At("HEAD"))
+    private void onRender(DrawContext context, int mouseX, int mouseY, CallbackInfo ci) {
         HandledScreen<?> self = (HandledScreen<?>) (Object) this;
         if (!(self instanceof GenericContainerScreen)) return;
 

@@ -23,6 +23,13 @@ public class ClanCheckConfig {
     // ImgBB
     public String imgbbApiKey = "";
 
+    /**
+     * Сколько дней держать кропы в clancheck-logs/crops. Кроп — единственный способ
+     * перепроверить запись, когда ссылка на хостинге умрёт, поэтому сразу их не
+     * удаляем. 0 или меньше — не чистить вообще.
+     */
+    public int cropKeepDays = 14;
+
     public static ClanCheckConfig getInstance() {
         if (instance == null) load();
         return instance;

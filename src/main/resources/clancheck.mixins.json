@@ -5,7 +5,6 @@
   "client": [
     "HandledScreenMixin",
     "HandledScreenAccessor",
-    "KeyboardMixin",
     "DrawContextTooltipMixin"
   ],
   "injectors": {

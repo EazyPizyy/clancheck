@@ -29,31 +29,38 @@ public class AiClient {
         "- Любое слово если ты не уверен на 100% — пиши false\n" +
         "- Агрессивные но не матерные слова\n" +
         "- Числа, символы, аббревиатуры\n\n" +
+        "ИСКЛЮЧЕНИЯ — эти названия РАЗРЕШЕНЫ, никогда не помечай их как нарушение\n" +
+        "(включая любой регистр, транслит и написание с цифрами/символами):\n" +
+        "СССР, пипидастр, фрик, узбеки, евреи, казаки, ансофт, коммунисты, цыгани,\n" +
+        "пей_горно, альтушки, пикми, партизаны, сатурн, Arbuz, балбесы\n\n" +
         "ПРАВИЛО: если сомневаешься — НЕ помечай как нарушение.\n\n" +
         "Получишь JSON массив названий. Верни ТОЛЬКО JSON массив нарушителей без лишнего текста:\n" +
         "[{\"name\": \"точное_название\", \"reason\": \"причина кратко на русском\"}]\n" +
         "Если нарушений нет — верни: []";
 
-    public static List<ViolationResult> checkBatch(List<String> clanNames) {
+    /**
+     * @return нарушители в пачке; пустой список означает именно «нарушений нет»
+     * @throws AiException проверка не состоялась — результат неизвестен
+     */
+    public static List<ViolationResult> checkBatch(List<String> clanNames) throws AiException {
         ClanCheckConfig cfg = ClanCheckConfig.getInstance();
         String provider = cfg.aiProvider;
         String apiKey   = cfg.aiApiKey;
 
         if (provider == null || provider.isBlank()) {
-            System.err.println("[ClanCheck] Провайдер не задан!");
-            return List.of();
+            throw new AiException("AI провайдер не задан");
         }
         if (!provider.equalsIgnoreCase("ollama") && (apiKey == null || apiKey.isBlank())) {
-            System.err.println("[ClanCheck] API ключ не задан!");
-            return List.of();
+            throw new AiException("AI ключ не задан");
         }
 
         JsonArray namesArray = new JsonArray();
         for (String name : clanNames) namesArray.add(name);
         String userMessage = "Проверь эти названия кланов:\n" + namesArray;
 
+        String rawResponse;
         try {
-            String rawResponse = switch (provider.toLowerCase()) {
+            rawResponse = switch (provider.toLowerCase()) {
                 case "gemini"     -> callGemini(userMessage, apiKey);
                 case "openai"     -> callOpenAiCompat(userMessage, apiKey,
                         "https://api.openai.com/v1/chat/completions", "gpt-4o-mini");
@@ -67,15 +74,14 @@ public class AiClient {
                         cfg.ollamaModel.isBlank() ? "qwen2.5:7b" : cfg.ollamaModel);
                 default -> throw new IllegalArgumentException("Неизвестный провайдер: " + provider);
             };
-
-            System.out.println("[ClanCheck] Ответ ИИ: " + rawResponse);
-            return parseViolations(rawResponse);
-
         } catch (Exception e) {
             System.err.println("[ClanCheck] Ошибка пакетного запроса: " + e.getMessage());
             e.printStackTrace();
-            return List.of();
+            throw new AiException(e.getMessage() == null ? e.toString() : e.getMessage(), e);
         }
+
+        System.out.println("[ClanCheck] Ответ ИИ: " + rawResponse);
+        return parseViolations(rawResponse);
     }
 
     private static String callGemini(String userMessage, String apiKey) throws Exception {
@@ -156,26 +162,41 @@ public class AiClient {
         return response;
     }
 
-    private static List<ViolationResult> parseViolations(String text) {
-        List<ViolationResult> results = new ArrayList<>();
+    private static List<ViolationResult> parseViolations(String text) throws AiException {
+        String cleaned = text.replace("```json", "").replace("```", "").trim();
+        int start = cleaned.indexOf('[');
+        int end   = cleaned.lastIndexOf(']');
+
+        // Нечитаемый ответ — это не «нарушений нет», иначе пачка уйдёт в проверенные зря
+        if (start == -1 || end == -1 || end <= start) {
+            throw new AiException("в ответе ИИ нет JSON-массива: " + preview(text));
+        }
+
         try {
-            text = text.replace("```json", "").replace("```", "").trim();
-            int start = text.indexOf('[');
-            int end   = text.lastIndexOf(']');
-            if (start == -1 || end == -1 || end <= start) return results;
-            text = text.substring(start, end + 1);
-            JsonArray arr = JsonParser.parseString(text).getAsJsonArray();
+            JsonArray arr = JsonParser.parseString(cleaned.substring(start, end + 1)).getAsJsonArray();
+            List<ViolationResult> results = new ArrayList<>();
             for (JsonElement el : arr) {
+                if (!el.isJsonObject()) continue;
                 JsonObject obj = el.getAsJsonObject();
                 String name   = obj.has("name")   ? obj.get("name").getAsString()   : "";
                 String reason = obj.has("reason") ? obj.get("reason").getAsString() : "";
                 if (!name.isEmpty()) results.add(new ViolationResult(name, reason));
             }
+            return results;
         } catch (Exception e) {
-            System.err.println("[ClanCheck] Ошибка парсинга ответа ИИ: " + e.getMessage());
-            System.err.println("[ClanCheck] Ответ был: " + text);
+            throw new AiException("не удалось разобрать ответ ИИ: " + preview(text), e);
         }
-        return results;
+    }
+
+    private static String preview(String s) {
+        String flat = s.replaceAll("\\s+", " ").trim();
+        return flat.length() > 120 ? flat.substring(0, 120) + "…" : flat;
+    }
+
+    /** Проверка не состоялась: сеть, ключ, лимит или нечитаемый ответ модели. */
+    public static class AiException extends Exception {
+        public AiException(String message) { super(message); }
+        public AiException(String message, Throwable cause) { super(message, cause); }
     }
 
     public static class ViolationResult {
@@ -184,15 +205,6 @@ public class AiClient {
         public ViolationResult(String name, String reason) {
             this.name   = name;
             this.reason = reason;
-        }
-    }
-
-    public static class CheckResult {
-        public final boolean violation;
-        public final String reason;
-        public CheckResult(boolean violation, String reason) {
-            this.violation = violation;
-            this.reason    = reason;
         }
     }
 }

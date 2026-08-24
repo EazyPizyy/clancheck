@@ -1,5 +1,6 @@
 package com.clancheck.mixin;
 
+import com.clancheck.util.TooltipRectHolder;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.tooltip.TooltipComponent;
@@ -15,22 +16,6 @@ import java.util.List;
 
 @Mixin(DrawContext.class)
 public abstract class DrawContextTooltipMixin {
-
-    public static class TooltipRect {
-        public final int x;
-        public final int y;
-        public final int width;
-        public final int height;
-
-        TooltipRect(int x, int y, int width, int height) {
-            this.x = x;
-            this.y = y;
-            this.width = width;
-            this.height = height;
-        }
-    }
-
-    private static volatile TooltipRect lastRect;
 
     @Shadow
     public abstract int getScaledWindowWidth();
@@ -55,14 +40,6 @@ public abstract class DrawContextTooltipMixin {
         }
 
         Vector2ic pos = positioner.getPosition(getScaledWindowWidth(), getScaledWindowHeight(), x, y, width, height);
-        lastRect = new TooltipRect(pos.x(), pos.y(), width, height);
-    }
-
-    public static TooltipRect getLastRect() {
-        return lastRect;
-    }
-
-    public static void clear() {
-        lastRect = null;
+        TooltipRectHolder.set(pos.x(), pos.y(), width, height);
     }
 }

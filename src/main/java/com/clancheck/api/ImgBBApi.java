@@ -1,28 +1,52 @@
 package com.clancheck.api;
 
 import com.clancheck.config.ClanCheckConfig;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
-import java.io.*;
+import java.io.File;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.nio.file.Files;
-import java.util.Base64;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Base64;
 
 public class ImgBBApi {
 
     private static final String UPLOAD_URL = "https://api.imgbb.com/1/upload";
 
-    public static String uploadScreenshot(File screenshotFile, String targetName) {
-        String apiKey = ClanCheckConfig.getInstance().imgbbApiKey;
-        if (apiKey == null || apiKey.isBlank()) {
-            System.err.println("[ClanCheck] ImgBB API ключ не задан!");
-            return null;
-        }
+    /**
+     * Итог загрузки: {@code url} заполнен ровно тогда, когда всё получилось.
+     *
+     * <p>Вид отказа важен, потому что реакция разная. {@code BAD_KEY} — сдаваться
+     * сразу, без ключа не заработает ничего. {@code REFUSED} — хостинг ответил «нет»
+     * именно на этот файл: так ImgBB отвечает, например, на картинку из своего
+     * чёрного списка, при этом соседние файлы грузятся нормально. {@code NO_ANSWER} —
+     * ответа не было вовсе, это про сеть. Два последних сами по себе не повод
+     * бросать скан: решает уже вызывающий, по серии подряд.
+     */
+    public record Result(String url, String reason, Kind kind) {
+        public enum Kind { OK, BAD_KEY, REFUSED, NO_ANSWER }
+        public boolean ok() { return url != null; }
+    }
 
+    private static Result ok(String url)          { return new Result(url, null, Result.Kind.OK); }
+    private static Result badKey(String reason)   { return new Result(null, reason, Result.Kind.BAD_KEY); }
+    private static Result refused(String reason)  { return new Result(null, reason, Result.Kind.REFUSED); }
+    private static Result noAnswer(String reason) { return new Result(null, reason, Result.Kind.NO_ANSWER); }
+
+    public static Result upload(File screenshotFile) {
+        String apiKey = ClanCheckConfig.getInstance().imgbbApiKey;
+        if (apiKey == null || apiKey.isBlank())
+            return badKey("ключ не задан — /clancheck setkey imgbb <ключ>");
+        apiKey = apiKey.trim();   // ключ вставляют копипастой, часто с пробелом на хвосте
+
+        int code;
+        String response;
         try {
             byte[] imageBytes = Files.readAllBytes(screenshotFile.toPath());
             String base64Image = Base64.getEncoder().encodeToString(imageBytes);
@@ -34,25 +58,59 @@ public class ImgBBApi {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(60000);
 
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(body.getBytes(StandardCharsets.UTF_8));
             }
 
-            int code = conn.getResponseCode();
+            code = conn.getResponseCode();
             InputStream is = (code == 200) ? conn.getInputStream() : conn.getErrorStream();
-            String response = new String(is.readAllBytes());
-
-            JsonObject json = JsonParser.parseString(response).getAsJsonObject();
-            if (json.get("success").getAsBoolean()) {
-                return json.getAsJsonObject("data").get("url").getAsString();
-            } else {
-                System.err.println("[ClanCheck] ImgBB ошибка: " + response);
-                return null;
-            }
+            response = (is == null) ? "" : new String(is.readAllBytes(), StandardCharsets.UTF_8);
         } catch (Exception e) {
-            System.err.println("[ClanCheck] ImgBB upload failed: " + e.getMessage());
-            return null;
+            // Ответа не дождались — это про сеть, а не про хостинг.
+            String reason = e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : ": " + e.getMessage());
+            System.err.println("[ClanCheck] ImgBB: запрос не дошёл — " + reason);
+            return noAnswer(reason);
         }
+
+        try {
+            JsonObject json = JsonParser.parseString(response).getAsJsonObject();
+            JsonElement success = json.get("success");
+            if (success != null && success.isJsonPrimitive() && success.getAsBoolean()) {
+                JsonObject data = json.getAsJsonObject("data");
+                JsonElement urlEl = (data == null) ? null : data.get("url");
+                if (urlEl != null && urlEl.isJsonPrimitive()) return ok(urlEl.getAsString());
+            }
+        } catch (Exception ignored) {
+            // Не JSON — значит отвечал не ImgBB, а что-то по пути. Разберём ниже как отказ.
+        }
+
+        // Хостинг ответил «нет». Показываем его же формулировку: она объясняет
+        // причину куда лучше, чем наше «недоступен».
+        System.err.println("[ClanCheck] ImgBB отказал (HTTP " + code + "): " + response);
+        String message = extractMessage(response);
+        String reason = "HTTP " + code + " — " + message;
+
+        // Отдельно только негодный ключ: это единственный отказ, после которого
+        // бессмысленно пробовать вообще. «Forbidden» и прочее относится к файлу —
+        // проверено вручную: тот же ключ рядом грузит другие картинки нормально.
+        if (message.toLowerCase().contains("api v1 key")) return badKey(reason);
+        return refused(reason);
+    }
+
+    /** Достаёт error.message из ответа ImgBB; если не вышло — сам ответ, обрезанный. */
+    private static String extractMessage(String response) {
+        try {
+            JsonObject err = JsonParser.parseString(response).getAsJsonObject()
+                    .getAsJsonObject("error");
+            JsonElement msg = (err == null) ? null : err.get("message");
+            if (msg != null && msg.isJsonPrimitive()) return msg.getAsString();
+        } catch (Exception ignored) { }
+        String flat = response.replaceAll("\\s+", " ").trim();
+        if (flat.isEmpty()) return "пустой ответ";
+        return flat.length() > 160 ? flat.substring(0, 160) + "…" : flat;
     }
 }
