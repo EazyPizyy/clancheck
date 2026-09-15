@@ -46,6 +46,12 @@ public class ClanCheckConfig {
     /** Сколько дней жить записям кэша. */
     public int cacheKeepDays = 7;
 
+    // Visuals & Custom Theme
+    public int accentColor = 0xFF8A2BE2;   // Основной акцентный цвет (Neon Purple)
+    public int violatorColor = 0xFFFF3333; // Цвет рамки нарушителей
+    public boolean renderGlow = true;      // Неоновое свечение элементов
+    public boolean guiOpen = false;        // Открыта ли панель настроек
+
     public static ClanCheckConfig getInstance() {
         if (instance == null) load();
         return instance;
@@ -61,6 +67,8 @@ public class ClanCheckConfig {
                     instance.ollamaModel = "qwen2.5:7b";
                 if (instance.batchSize <= 0) instance.batchSize = 21;
                 if (instance.cacheKeepDays <= 0) instance.cacheKeepDays = 7;
+                if (instance.accentColor == 0) instance.accentColor = 0xFF8A2BE2;
+                if (instance.violatorColor == 0) instance.violatorColor = 0xFFFF3333;
                 if (instance.imgbbApiKeys == null) instance.imgbbApiKeys = new java.util.ArrayList<>();
                 if (instance.imgbbApiKey != null && !instance.imgbbApiKey.isBlank()) {
                     String trimmed = instance.imgbbApiKey.trim();

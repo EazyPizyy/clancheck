@@ -1,13 +1,14 @@
 package com.clancheck;
 
+import com.clancheck.config.ClanCheckConfig;
+import com.clancheck.gui.RenderUtils;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 
 /**
- * Панель прогресса поверх HUD, пока идёт скан: страница, счётчики, время,
- * текущее действие. Всё, что раньше тонуло в чате, теперь видно всегда.
+ * Панель прогресса поверх HUD в стилистике современных визуалов.
  */
 public final class HudOverlay {
 
@@ -23,9 +24,10 @@ public final class HudOverlay {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (mc.player == null || mc.options.hudHidden) return;
         TextRenderer tr = mc.textRenderer;
+        ClanCheckConfig cfg = ClanCheckConfig.getInstance();
 
         boolean hasViolations = ClanScanner.getViolationsFound() > 0;
-        int accent = hasViolations ? 0xFFFF5555 : 0xFF3DDC84;
+        int accent = hasViolations ? cfg.violatorColor : cfg.accentColor;
 
         long sec = Math.max(0, (System.currentTimeMillis() - ClanScanner.getScanStartMs()) / 1000);
         String time = sec / 60 + ":" + String.format("%02d", sec % 60);
@@ -42,29 +44,34 @@ public final class HudOverlay {
         for (String s : lines) textW = Math.max(textW, tr.getWidth(s));
         textW = Math.max(textW, tr.getWidth(action));
 
-        int w = textW + 12;
-        int h = 6 + 12 + lines.length * 11 + 12 + 4; // заголовок + строки + действие
-        int x = ctx.getScaledWindowWidth() - w - 4;
-        int y = 4;
+        int w = textW + 14;
+        int h = 6 + 12 + lines.length * 11 + 12 + 4;
+        int x = ctx.getScaledWindowWidth() - w - 6;
+        int y = 6;
 
-        // Фон и рамка
-        ctx.fill(x, y, x + w, y + h, 0xB00E0E12);
-        ctx.fill(x, y, x + w, y + 1, accent);
-        ctx.fill(x, y + h - 1, x + w, y + h, accent);
-        ctx.fill(x, y, x + 1, y + h, accent);
-        ctx.fill(x + w - 1, y, x + w, y + h, accent);
+        // Неоновое свечение HUD
+        if (cfg.renderGlow) {
+            RenderUtils.drawGlowBorder(ctx, x, y, w, h, accent, 2);
+        }
+
+        // Фон и 1px рамка
+        RenderUtils.drawRect(ctx, x, y, w, h, 0xEE0D0E15);
+        RenderUtils.drawBorder(ctx, x, y, w, h, 0xFF222536);
+
+        // Градиентная полоска вверху
+        RenderUtils.drawGradientHorizontal(ctx, x + 1, y + 1, w - 2, 2, accent, RenderUtils.interpolateColor(accent, 0xFFFFFFFF, 0.35f));
 
         // Заголовок с мигающим индикатором работы
         boolean blink = (System.currentTimeMillis() / 600) % 2 == 0;
         String dot = blink ? "● " : "  ";
-        ctx.drawTextWithShadow(tr, dot + "ClanCheck", x + 6, y + 5, accent);
+        ctx.drawTextWithShadow(tr, dot + "ClanCheck", x + 6, y + 6, accent);
 
-        int ty = y + 5 + 12;
+        int ty = y + 6 + 12;
         for (String s : lines) {
-            ctx.drawTextWithShadow(tr, s, x + 6, ty, 0xFFE0E0E0);
+            ctx.drawTextWithShadow(tr, s, x + 6, ty, 0xFFE0E5F5);
             ty += 11;
         }
-        ctx.drawTextWithShadow(tr, action, x + 6, ty, 0xFF9E9E9E);
+        ctx.drawTextWithShadow(tr, action, x + 6, ty, 0xFF8A92A8);
     }
 
     private static String truncate(String s, int max) {
