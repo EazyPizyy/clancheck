@@ -278,10 +278,24 @@ public final class ClanCheckCommands {
                     })
                 )
 
+                // /clancheck gui
+                .then(literal("gui")
+                    .executes(ctx -> {
+                        ClanCheckConfig cfg = ClanCheckConfig.getInstance();
+                        cfg.guiOpen = !cfg.guiOpen;
+                        ClanCheckConfig.save();
+                        ctx.getSource().sendFeedback(Text.literal(
+                            "§aОкно настроек ClanCheck: " + (cfg.guiOpen ? "§aвключено §7(отображается в меню списка кланов)" : "§cскрыто")
+                        ));
+                        return 1;
+                    })
+                )
+
                 // /clancheck help (по умолчанию)
                 .executes(ctx -> {
                     ctx.getSource().sendFeedback(Text.literal(
                         "§e=== ClanCheck команды ===\n" +
+                        "§f/clancheck gui §7— открыть/скрыть GUI настроек (в списке кланов: RSHIFT или кнопка ⚙)\n" +
                         "§f/clancheck start §7— запустить скан (или клавиша §fK§7)\n" +
                         "§f/clancheck stop §7— остановить сканирование\n" +
                         "§f/clancheck setprovider <провайдер> [ключ]\n" +

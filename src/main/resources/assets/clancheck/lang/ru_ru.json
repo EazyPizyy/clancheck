@@ -1,4 +1,5 @@
 {
   "key.clancheck.toggle": "ClanCheck: Запустить/Остановить",
+  "key.clancheck.gui": "ClanCheck: Настройки GUI",
   "category.clancheck.main": "ClanCheck"
 }

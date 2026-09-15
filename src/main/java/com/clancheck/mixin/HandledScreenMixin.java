@@ -194,6 +194,21 @@ public class HandledScreenMixin {
         }
     }
 
+    @Inject(method = "keyPressed", at = @At("HEAD"), cancellable = true)
+    private void onKeyPressed(int keyCode, int scanCode, int modifiers,
+                              CallbackInfoReturnable<Boolean> cir) {
+        HandledScreen<?> self = (HandledScreen<?>) (Object) this;
+        if (!(self instanceof GenericContainerScreen containerScreen)) return;
+        if (!ScreenNavigator.isClanMenu(containerScreen)) return;
+
+        if (com.clancheck.ClanCheckMod.getGuiKey().matchesKey(keyCode, scanCode)) {
+            ClanCheckConfig cfg = ClanCheckConfig.getInstance();
+            cfg.guiOpen = !cfg.guiOpen;
+            ClanCheckConfig.save();
+            cir.setReturnValue(true);
+        }
+    }
+
     private int getSettingsWinX(HandledScreenAccessor acc, int screenWidth) {
         int winW = ClanSettingsGui.WIDTH;
         int winX = acc.getX() + acc.getBackgroundWidth() + 4;

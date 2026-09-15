@@ -21,6 +21,11 @@ public class ClanCheckMod implements ClientModInitializer {
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
     private static KeyBinding toggleKey;
+    private static KeyBinding guiKey;
+
+    public static KeyBinding getGuiKey() {
+        return guiKey;
+    }
 
     @Override
     public void onInitializeClient() {
@@ -31,6 +36,13 @@ public class ClanCheckMod implements ClientModInitializer {
                 "key.clancheck.toggle",
                 InputUtil.Type.KEYSYM,
                 GLFW.GLFW_KEY_K,
+                "category.clancheck.main"
+        ));
+
+        guiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.clancheck.gui",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_RIGHT_SHIFT,
                 "category.clancheck.main"
         ));
 
