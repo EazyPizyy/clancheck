@@ -1,6 +1,7 @@
 package com.clancheck.mixin;
 
 import com.clancheck.ClanScanner;
+import com.clancheck.HudOverlay;
 import com.clancheck.config.ClanCheckConfig;
 import com.clancheck.gui.ClanSettingsGui;
 import com.clancheck.gui.RenderUtils;
@@ -22,6 +23,14 @@ public class HandledScreenMixin {
     private static final int BTN_W = 56;
     private static final int BTN_H = 12;
     private static final int OPT_W = 16;
+
+    /**
+     * Отрисовка информационной панели сканирования поверх любых контейнеров без затемнения.
+     */
+    @Inject(method = "render", at = @At("TAIL"))
+    private void onRenderTail(DrawContext context, int mouseX, int mouseY, float delta, CallbackInfo ci) {
+        HudOverlay.render(context);
+    }
 
     /**
      * Рисуем кнопки управления и окно настроек поверх GUI только в меню кланов.
@@ -123,6 +132,11 @@ public class HandledScreenMixin {
     @Inject(method = "mouseClicked", at = @At("HEAD"), cancellable = true)
     private void onMouseClicked(double mouseX, double mouseY, int button,
                                 CallbackInfoReturnable<Boolean> cir) {
+        if (HudOverlay.mouseClicked(mouseX, mouseY, button)) {
+            cir.setReturnValue(true);
+            return;
+        }
+
         HandledScreen<?> self = (HandledScreen<?>) (Object) this;
         if (!(self instanceof GenericContainerScreen containerScreen)) return;
         if (!ScreenNavigator.isClanMenu(containerScreen)) return;
@@ -165,6 +179,11 @@ public class HandledScreenMixin {
     private void onMouseDragged(double mouseX, double mouseY, int button, double deltaX, double deltaY,
                                 CallbackInfoReturnable<Boolean> cir) {
         HandledScreen<?> self = (HandledScreen<?>) (Object) this;
+        if (HudOverlay.mouseDragged(mouseX, mouseY, button, self.width, self.height)) {
+            cir.setReturnValue(true);
+            return;
+        }
+
         if (!(self instanceof GenericContainerScreen containerScreen)) return;
         if (!ScreenNavigator.isClanMenu(containerScreen)) return;
 
@@ -182,6 +201,11 @@ public class HandledScreenMixin {
     @Inject(method = "mouseReleased", at = @At("HEAD"), cancellable = true)
     private void onMouseReleased(double mouseX, double mouseY, int button,
                                  CallbackInfoReturnable<Boolean> cir) {
+        if (HudOverlay.mouseReleased(mouseX, mouseY, button)) {
+            cir.setReturnValue(true);
+            return;
+        }
+
         HandledScreen<?> self = (HandledScreen<?>) (Object) this;
         if (!(self instanceof GenericContainerScreen containerScreen)) return;
         if (!ScreenNavigator.isClanMenu(containerScreen)) return;

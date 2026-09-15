@@ -51,6 +51,8 @@ public class ClanCheckConfig {
     public int violatorColor = 0xFFFF3333; // Цвет рамки нарушителей
     public boolean renderGlow = true;      // Неоновое свечение элементов
     public boolean guiOpen = false;        // Открыта ли панель настроек
+    public int hudX = -1;                  // Позиция HUD оверлея по X (-1 = авто в углу)
+    public int hudY = -1;                  // Позиция HUD оверлея по Y (-1 = авто в углу)
 
     public static ClanCheckConfig getInstance() {
         if (instance == null) load();
