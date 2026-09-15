@@ -113,8 +113,8 @@ public final class ScreenshotService {
 
             if (cropW > 0 && cropH > 0 && startX < width && startY < height) {
                 try (NativeImage crop = new NativeImage(NativeImage.Format.RGBA, cropW, cropH, false)) {
-                    // Высокопроизводительное нативное копирование памяти STB
-                    crop.copyRect(img, startX, startY, 0, 0, cropW, cropH, false, false);
+                    // Копируем область из полноэкранного кадра (img) в выделенный буфер (crop)
+                    img.copyRect(crop, startX, startY, 0, 0, cropW, cropH, false, false);
                     File cropFile = new File(dir, "cropped_" + base);
                     crop.writeTo(cropFile);
                     return cropFile;
