@@ -1,10 +1,13 @@
 package com.clancheck.scanner;
 
 import com.clancheck.ChatUtil;
+import com.clancheck.mixin.HandledScreenAccessor;
 import com.clancheck.util.TooltipRectHolder;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
 import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.util.ScreenshotRecorder;
+import net.minecraft.screen.slot.Slot;
 
 import java.io.File;
 import java.util.concurrent.CompletableFuture;
@@ -28,23 +31,43 @@ public final class ScreenshotService {
     public record Capture(NativeImage image, TooltipRectHolder.TooltipRect rect, double scale) {}
 
     /**
-     * Ждёт, пока тултип отрисуется и стабилизируется (два замера подряд одинаковы).
+     * Ждёт, пока целевой слот сфокусируется и тултип отрисуется в буфере.
      */
-    public static void waitForTooltip(long timeoutMs) {
+    public static void waitForTooltip(MinecraftClient client, GenericContainerScreen screen, int slotIndex, long timeoutMs) {
         long deadline = System.currentTimeMillis() + timeoutMs;
+        Slot targetSlot = (screen != null && slotIndex >= 0 && slotIndex < screen.getScreenHandler().slots.size())
+                ? screen.getScreenHandler().slots.get(slotIndex) : null;
+
         while (System.currentTimeMillis() < deadline) {
-            TooltipRectHolder.TooltipRect r1 = TooltipRectHolder.getLastRect();
-            if (r1 != null) {
-                sleep(100);
-                TooltipRectHolder.TooltipRect r2 = TooltipRectHolder.getLastRect();
-                if (r2 != null && r2.x == r1.x && r2.y == r1.y
-                        && r2.width == r1.width && r2.height == r1.height) {
-                    return; // стабилен
+            CompletableFuture<Boolean> check = new CompletableFuture<>();
+            client.execute(() -> {
+                try {
+                    HandledScreenAccessor acc = (HandledScreenAccessor) screen;
+                    Slot focused = acc.getFocusedSlot();
+                    boolean slotOk = (targetSlot == null) ? (focused != null) : (focused == targetSlot);
+                    boolean rectOk = TooltipRectHolder.getLastRect() != null;
+                    check.complete(slotOk && rectOk);
+                } catch (Exception e) {
+                    check.complete(false);
                 }
-            } else {
-                sleep(50);
+            });
+
+            boolean ready = false;
+            try {
+                ready = check.get(200, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {}
+
+            if (ready) {
+                // Дожидаемся полной прорисовки кадра
+                sleep(120);
+                return;
             }
+            sleep(40);
         }
+    }
+
+    public static void waitForTooltip(long timeoutMs) {
+        sleep(Math.min(200, timeoutMs));
     }
 
     /**

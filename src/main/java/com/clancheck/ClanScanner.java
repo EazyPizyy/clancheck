@@ -380,18 +380,16 @@ public class ClanScanner {
 
         if (slotIndex >= 0) {
             status = "Скриншот: " + clanName;
-            HandledScreenAccessor accessor = (HandledScreenAccessor) screen;
-            int slotX = ScreenNavigator.getSlotCenterX(accessor.getX(), slotIndex);
-            int slotY = ScreenNavigator.getSlotCenterY(accessor.getY(), slotIndex);
-
             ScreenNavigator.hoverSlot(client, screen, slotIndex);
-            ScreenshotService.waitForTooltip(TOOLTIP_TIMEOUT_MS);
+            ScreenshotService.waitForTooltip(client, screen, slotIndex, TOOLTIP_TIMEOUT_MS);
 
             ScreenshotService.Capture cap = ScreenshotService.takeScreenshot(client);
             if (cap == null) {
                 sendMessage("§e  Скриншот не создан!");
             } else {
                 try {
+                    int slotX = ScreenNavigator.getSlotCenterX(screen, slotIndex);
+                    int slotY = ScreenNavigator.getSlotCenterY(screen, slotIndex);
                     File cropped = ScreenshotService.saveCrop(cap, slotX, slotY, LogManager.getCropDir().toFile());
                     if (cropped != null) {
                         cropName = cropped.getName();
@@ -510,32 +508,61 @@ public class ClanScanner {
 
     private static AiClient.ViolationResult violationFor(List<AiClient.ViolationResult> violations,
                                                          int index, String clanName) {
-        AiClient.ViolationResult byName = null;
+        // Приоритет 1: точное совпадение по названию клана
         for (AiClient.ViolationResult v : violations) {
-            if (v.index() == index) return v;
-            if (byName == null && v.name() != null && v.name().equalsIgnoreCase(clanName)) byName = v;
+            if (v.name() != null && v.name().equalsIgnoreCase(clanName)) return v;
         }
-        return byName;
+        // Приоритет 2: нормализованное (squash) совпадение
+        String sClan = squash(clanName);
+        for (AiClient.ViolationResult v : violations) {
+            if (v.name() != null && squash(v.name()).equals(sClan)) return v;
+        }
+        // Приоритет 3: совпадение по индексу (только если имя не противоречит)
+        for (AiClient.ViolationResult v : violations) {
+            if (v.index() == index) {
+                if (v.name() == null || v.name().isBlank() || squash(v.name()).equals(sClan)) {
+                    return v;
+                }
+            }
+        }
+        return null;
     }
 
     private static ClanEntry resolveEntry(List<ClanEntry> batch, AiClient.ViolationResult viol) {
-        if (viol.index() >= 0 && viol.index() < batch.size()) return batch.get(viol.index());
+        if (viol == null) return null;
 
-        if (viol.name() == null || viol.name().isBlank()) return null;
+        // Приоритет 1: точное совпадение имени клана
+        if (viol.name() != null && !viol.name().isBlank()) {
+            for (ClanEntry e : batch) {
+                if (e.clanName().equalsIgnoreCase(viol.name())) return e;
+            }
 
-        for (ClanEntry e : batch) {
-            if (e.clanName().equalsIgnoreCase(viol.name())) return e;
+            // Приоритет 2: нормализованное совпадение (без цвета, регистра, символов)
+            ClanEntry only = onlyMatch(batch, e -> squash(e.clanName()).equals(squash(viol.name())));
+            if (only != null) return only;
         }
 
-        ClanEntry only = onlyMatch(batch, e -> squash(e.clanName()).equals(squash(viol.name())));
-        if (only != null) return only;
+        // Приоритет 3: совпадение по индексу только если имя клана совместимо
+        if (viol.index() >= 0 && viol.index() < batch.size()) {
+            ClanEntry byIndex = batch.get(viol.index());
+            if (viol.name() == null || viol.name().isBlank()
+                    || squash(byIndex.clanName()).contains(squash(viol.name()))
+                    || squash(viol.name()).contains(squash(byIndex.clanName()))) {
+                return byIndex;
+            }
+        }
 
-        String needle = squash(viol.name());
-        return onlyMatch(batch, e -> {
-            String hay = squash(e.clanName());
-            return !needle.isEmpty() && !hay.isEmpty()
-                    && (hay.contains(needle) || needle.contains(hay));
-        });
+        // Приоритет 4: частичное совпадение подстроки
+        if (viol.name() != null && !viol.name().isBlank()) {
+            String needle = squash(viol.name());
+            return onlyMatch(batch, e -> {
+                String hay = squash(e.clanName());
+                return !needle.isEmpty() && !hay.isEmpty()
+                        && (hay.contains(needle) || needle.contains(hay));
+            });
+        }
+
+        return null;
     }
 
     private static ClanEntry onlyMatch(List<ClanEntry> batch, java.util.function.Predicate<ClanEntry> p) {

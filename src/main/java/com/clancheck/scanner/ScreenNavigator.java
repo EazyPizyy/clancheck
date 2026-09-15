@@ -37,6 +37,44 @@ public final class ScreenNavigator {
     }
 
     /**
+     * Координата X верхнего левого угла слота в координатах GUI с использованием фактического Slot.
+     */
+    public static int getSlotX(GenericContainerScreen screen, int slotIndex) {
+        HandledScreenAccessor accessor = (HandledScreenAccessor) screen;
+        GenericContainerScreenHandler handler = screen.getScreenHandler();
+        if (slotIndex >= 0 && slotIndex < handler.slots.size()) {
+            return accessor.getX() + handler.slots.get(slotIndex).x;
+        }
+        return accessor.getX() + 8 + (slotIndex % 9) * 18;
+    }
+
+    /**
+     * Координата Y верхнего левого угла слота в координатах GUI с использованием фактического Slot.
+     */
+    public static int getSlotY(GenericContainerScreen screen, int slotIndex) {
+        HandledScreenAccessor accessor = (HandledScreenAccessor) screen;
+        GenericContainerScreenHandler handler = screen.getScreenHandler();
+        if (slotIndex >= 0 && slotIndex < handler.slots.size()) {
+            return accessor.getY() + handler.slots.get(slotIndex).y;
+        }
+        return accessor.getY() + 18 + (slotIndex / 9) * 18;
+    }
+
+    /**
+     * Точный центр слота по X.
+     */
+    public static int getSlotCenterX(GenericContainerScreen screen, int slotIndex) {
+        return getSlotX(screen, slotIndex) + 8;
+    }
+
+    /**
+     * Точный центр слота по Y.
+     */
+    public static int getSlotCenterY(GenericContainerScreen screen, int slotIndex) {
+        return getSlotY(screen, slotIndex) + 8;
+    }
+
+    /**
      * Координата X верхнего левого угла слота в координатах GUI.
      */
     public static int getSlotX(int guiX, int slotIndex) {
@@ -117,20 +155,25 @@ public final class ScreenNavigator {
      * Наведение курсора мыши на слот и сброс рамки тултипа.
      */
     public static void hoverSlot(MinecraftClient client, GenericContainerScreen screen, int slotIndex) {
+        CompletableFuture<Void> done = new CompletableFuture<>();
         client.execute(() -> {
             try {
                 TooltipRectHolder.clear();
-                HandledScreenAccessor accessor = (HandledScreenAccessor) screen;
-                int slotScreenX = getSlotCenterX(accessor.getX(), slotIndex);
-                int slotScreenY = getSlotCenterY(accessor.getY(), slotIndex);
+                int slotScreenX = getSlotCenterX(screen, slotIndex);
+                int slotScreenY = getSlotCenterY(screen, slotIndex);
 
                 double scale = client.getWindow().getScaleFactor();
                 long handle = client.getWindow().getHandle();
                 GLFW.glfwSetCursorPos(handle, slotScreenX * scale, slotScreenY * scale);
             } catch (Exception e) {
                 System.err.println("[ClanCheck] Ошибка перемещения курсора: " + e.getMessage());
+            } finally {
+                done.complete(null);
             }
         });
+        try {
+            done.get(1, TimeUnit.SECONDS);
+        } catch (Exception ignored) {}
     }
 
     /**
