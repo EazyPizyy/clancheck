@@ -119,6 +119,11 @@ public class ClanScanner {
         if (logFile != null)
             sendMessage("§7Лог скана: §f" + logFile.getFileName());
 
+        List<String> imgbbKeys = cfg.getImgbbKeys();
+        if (imgbbKeys.isEmpty()) {
+            sendMessage("§eВнимание: ключи ImgBB не заданы (/clancheck addkey imgbb <ключ>), скриншоты будут сохраняться только локально.");
+        }
+
         ScanCache.load();
         int prunedCache = ScanCache.pruneOlderThanDays(cfg.cacheKeepDays);
         if (prunedCache > 0)

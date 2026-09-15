@@ -30,6 +30,7 @@ public class ClanCheckConfig {
 
     // ImgBB
     public String imgbbApiKey = "";
+    public java.util.List<String> imgbbApiKeys = new java.util.ArrayList<>();
 
     /**
      * Сколько дней держать кропы в clancheck-logs/crops. Кроп — единственный способ
@@ -60,6 +61,13 @@ public class ClanCheckConfig {
                     instance.ollamaModel = "qwen2.5:7b";
                 if (instance.batchSize <= 0) instance.batchSize = 21;
                 if (instance.cacheKeepDays <= 0) instance.cacheKeepDays = 7;
+                if (instance.imgbbApiKeys == null) instance.imgbbApiKeys = new java.util.ArrayList<>();
+                if (instance.imgbbApiKey != null && !instance.imgbbApiKey.isBlank()) {
+                    String trimmed = instance.imgbbApiKey.trim();
+                    if (!instance.imgbbApiKeys.contains(trimmed)) {
+                        instance.imgbbApiKeys.add(trimmed);
+                    }
+                }
             } catch (Exception e) {
                 instance = new ClanCheckConfig();
             }
@@ -67,6 +75,39 @@ public class ClanCheckConfig {
             instance = new ClanCheckConfig();
             save();
         }
+    }
+
+    public synchronized java.util.List<String> getImgbbKeys() {
+        if (imgbbApiKeys == null) imgbbApiKeys = new java.util.ArrayList<>();
+        java.util.List<String> clean = new java.util.ArrayList<>();
+        for (String k : imgbbApiKeys) {
+            if (k != null && !k.isBlank()) {
+                String t = k.trim();
+                if (!clean.contains(t)) clean.add(t);
+            }
+        }
+        return clean;
+    }
+
+    public synchronized void addImgbbKey(String key) {
+        if (key == null || key.isBlank()) return;
+        if (imgbbApiKeys == null) imgbbApiKeys = new java.util.ArrayList<>();
+        String trimmed = key.trim();
+        if (!imgbbApiKeys.contains(trimmed)) {
+            imgbbApiKeys.add(trimmed);
+        }
+        imgbbApiKey = trimmed;
+    }
+
+    public synchronized void removeImgbbKey(String key) {
+        if (key == null || imgbbApiKeys == null) return;
+        imgbbApiKeys.remove(key.trim());
+        imgbbApiKey = imgbbApiKeys.isEmpty() ? "" : imgbbApiKeys.get(0);
+    }
+
+    public synchronized void clearImgbbKeys() {
+        if (imgbbApiKeys != null) imgbbApiKeys.clear();
+        imgbbApiKey = "";
     }
 
     public static synchronized void save() {
