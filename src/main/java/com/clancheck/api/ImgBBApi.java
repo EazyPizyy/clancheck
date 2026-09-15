@@ -6,18 +6,22 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.io.File;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.util.Base64;
 
 public class ImgBBApi {
 
     private static final String UPLOAD_URL = "https://api.imgbb.com/1/upload";
+    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(15))
+            .build();
 
     /**
      * Итог загрузки: {@code url} заполнен ровно тогда, когда всё получилось.
@@ -54,20 +58,16 @@ public class ImgBBApi {
             String body = "key=" + URLEncoder.encode(apiKey, StandardCharsets.UTF_8)
                     + "&image=" + URLEncoder.encode(base64Image, StandardCharsets.UTF_8);
 
-            HttpURLConnection conn = (HttpURLConnection) new URL(UPLOAD_URL).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(60000);
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(UPLOAD_URL))
+                    .timeout(Duration.ofSeconds(60))
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                    .build();
 
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.getBytes(StandardCharsets.UTF_8));
-            }
-
-            code = conn.getResponseCode();
-            InputStream is = (code == 200) ? conn.getInputStream() : conn.getErrorStream();
-            response = (is == null) ? "" : new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            HttpResponse<String> httpResponse = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            code = httpResponse.statusCode();
+            response = httpResponse.body() != null ? httpResponse.body() : "";
         } catch (Exception e) {
             // Ответа не дождались — это про сеть, а не про хостинг.
             String reason = e.getClass().getSimpleName()

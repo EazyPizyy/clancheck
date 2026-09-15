@@ -1,10 +1,12 @@
 package com.clancheck.mixin;
 
 import com.clancheck.ClanScanner;
+import com.clancheck.scanner.ScreenNavigator;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
+import net.minecraft.screen.GenericContainerScreenHandler;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -20,17 +22,19 @@ public class HandledScreenMixin {
     /**
      * Рисуем кнопку поверх GUI только если открыт список кланов.
      * Инжектимся в drawMouseoverTooltip (перед отрисовкой тултипа),
-     * чтобы тултип не перекрывался кнопкой.
+     * чтобы тултип не перекрывался кнопкой. Слоты к этому моменту
+     * уже отрисованы — здесь же подсвечиваем нарушителей красным.
      */
     @Inject(method = "drawMouseoverTooltip", at = @At("HEAD"))
     private void onRender(DrawContext context, int mouseX, int mouseY, CallbackInfo ci) {
         HandledScreen<?> self = (HandledScreen<?>) (Object) this;
-        if (!(self instanceof GenericContainerScreen)) return;
-
-        String title = self.getTitle().getString();
-        if (!title.equals("Список кланов")) return;
+        if (!(self instanceof GenericContainerScreen containerScreen)) return;
+        if (!ScreenNavigator.isClanMenu(containerScreen)) return;
 
         HandledScreenAccessor acc = (HandledScreenAccessor) self;
+
+        drawViolatorFrames(context, containerScreen, acc);
+
         int bx = acc.getX() + acc.getBackgroundWidth() - BTN_W - 2;
         int by = acc.getY() - BTN_H - 2;
 
@@ -64,16 +68,43 @@ public class HandledScreenMixin {
     }
 
     /**
+     * Красная рамка вокруг слотов, которые ИИ (или локальный фильтр) пометил
+     * нарушителями. Модератор видит виновников глазами, не листая лог.
+     */
+    private void drawViolatorFrames(DrawContext context, GenericContainerScreen screen,
+                                    HandledScreenAccessor acc) {
+        if (!ClanScanner.isRunning()) return;
+
+        GenericContainerScreenHandler handler = screen.getScreenHandler();
+        int containerSlots = handler.getRows() * 9;
+
+        int guiX = acc.getX();
+        int guiY = acc.getY();
+
+        for (int i = 0; i < containerSlots; i++) {
+            if (!ClanScanner.isViolatorSlot(i)) continue;
+
+            int sx = ScreenNavigator.getSlotX(guiX, i);
+            int sy = ScreenNavigator.getSlotY(guiY, i);
+
+            // Полупрозрачная заливка поверх предмета + яркая рамка 1px
+            context.fill(sx, sy, sx + 16, sy + 16, 0x40FF2020);
+            context.fill(sx - 1, sy - 1, sx + 17, sy,      0xFFFF4040);
+            context.fill(sx - 1, sy + 16, sx + 17, sy + 17, 0xFFFF4040);
+            context.fill(sx - 1, sy,      sx,      sy + 16, 0xFFFF4040);
+            context.fill(sx + 16, sy,     sx + 17, sy + 16, 0xFFFF4040);
+        }
+    }
+
+    /**
      * Перехватываем клик — если попал в кнопку, запускаем/останавливаем сканер.
      */
     @Inject(method = "mouseClicked", at = @At("HEAD"), cancellable = true)
     private void onMouseClicked(double mouseX, double mouseY, int button,
                                 CallbackInfoReturnable<Boolean> cir) {
         HandledScreen<?> self = (HandledScreen<?>) (Object) this;
-        if (!(self instanceof GenericContainerScreen)) return;
-
-        String title = self.getTitle().getString();
-        if (!title.equals("Список кланов")) return;
+        if (!(self instanceof GenericContainerScreen containerScreen)) return;
+        if (!ScreenNavigator.isClanMenu(containerScreen)) return;
         if (button != 0) return;
 
         HandledScreenAccessor acc = (HandledScreenAccessor) self;

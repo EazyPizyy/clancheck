@@ -3,14 +3,25 @@ package com.clancheck.api;
 import com.clancheck.config.ClanCheckConfig;
 import com.google.gson.*;
 
-import java.io.*;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 public class AiClient {
+
+    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(15))
+            .build();
+
+    /** Попытки на одну пачку: первая + две повторные с нарастающей паузой. */
+    private static final int MAX_ATTEMPTS = 3;
 
     private static final String PROMPT =
         "Ты модератор Minecraft сервера. Проверяй названия кланов ТОЛЬКО на явные нарушения.\n\n" +
@@ -34,13 +45,13 @@ public class AiClient {
         "СССР, пипидастр, фрик, узбеки, евреи, казаки, ансофт, коммунисты, цыгани,\n" +
         "пей_горно, альтушки, пикми, партизаны, сатурн, Arbuz, балбесы\n\n" +
         "ПРАВИЛО: если сомневаешься — НЕ помечай как нарушение.\n\n" +
-        "Получишь JSON массив названий. Верни ТОЛЬКО JSON массив нарушителей без лишнего текста:\n" +
-        "[{\"name\": \"точное_название\", \"reason\": \"причина кратко на русском\"}]\n" +
-        "Если нарушений нет — верни: []";
+        "Получишь пронумерованный список названий. Верни ТОЛЬКО JSON объект без markdown и пояснений:\n" +
+        "{\"violations\": [{\"name\": \"точное_название\", \"index\": <номер из списка, начиная с 1>, \"reason\": \"причина кратко на русском\"}]}\n" +
+        "Если нарушений нет — верни: {\"violations\": []}";
 
     /**
      * @return нарушители в пачке; пустой список означает именно «нарушений нет»
-     * @throws AiException проверка не состоялась — результат неизвестен
+     * @throws AiException проверка не состоялась после всех повторов — результат неизвестен
      */
     public static List<ViolationResult> checkBatch(List<String> clanNames) throws AiException {
         ClanCheckConfig cfg = ClanCheckConfig.getInstance();
@@ -54,34 +65,60 @@ public class AiClient {
             throw new AiException("AI ключ не задан");
         }
 
-        JsonArray namesArray = new JsonArray();
-        for (String name : clanNames) namesArray.add(name);
-        String userMessage = "Проверь эти названия кланов:\n" + namesArray;
-
-        String rawResponse;
-        try {
-            rawResponse = switch (provider.toLowerCase()) {
-                case "gemini"     -> callGemini(userMessage, apiKey);
-                case "openai"     -> callOpenAiCompat(userMessage, apiKey,
-                        "https://api.openai.com/v1/chat/completions", "gpt-4o-mini");
-                case "deepseek"   -> callOpenAiCompat(userMessage, apiKey,
-                        "https://api.deepseek.com/chat/completions", "deepseek-chat");
-                case "openrouter" -> callOpenAiCompat(userMessage, apiKey,
-                        "https://openrouter.ai/api/v1/chat/completions",
-                        "meta-llama/llama-3.3-70b-instruct:free");
-                case "ollama"     -> callOpenAiCompat(userMessage, "",
-                        "http://localhost:11434/v1/chat/completions",
-                        cfg.ollamaModel.isBlank() ? "qwen2.5:7b" : cfg.ollamaModel);
-                default -> throw new IllegalArgumentException("Неизвестный провайдер: " + provider);
-            };
-        } catch (Exception e) {
-            System.err.println("[ClanCheck] Ошибка пакетного запроса: " + e.getMessage());
-            e.printStackTrace();
-            throw new AiException(e.getMessage() == null ? e.toString() : e.getMessage(), e);
+        StringBuilder numbered = new StringBuilder("Проверь эти названия кланов:");
+        for (int i = 0; i < clanNames.size(); i++) {
+            numbered.append("\n").append(i + 1).append(". ").append(clanNames.get(i));
         }
+        String userMessage = numbered.toString();
 
-        System.out.println("[ClanCheck] Ответ ИИ: " + rawResponse);
-        return parseViolations(rawResponse);
+        AiException last = null;
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            String rawResponse;
+            try {
+                rawResponse = switch (provider.toLowerCase()) {
+                    case "gemini"     -> callGemini(userMessage, apiKey);
+                    case "openai"     -> callOpenAiCompat(userMessage, apiKey,
+                            "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true);
+                    case "deepseek"   -> callOpenAiCompat(userMessage, apiKey,
+                            "https://api.deepseek.com/chat/completions", "deepseek-chat", true);
+                    case "openrouter" -> callOpenAiCompat(userMessage, apiKey,
+                            "https://openrouter.ai/api/v1/chat/completions",
+                            "meta-llama/llama-3.3-70b-instruct:free", false);
+                    case "ollama"     -> callOpenAiCompat(userMessage, "",
+                            "http://localhost:11434/v1/chat/completions",
+                            cfg.ollamaModel.isBlank() ? "qwen2.5:7b" : cfg.ollamaModel, false);
+                    default -> throw new IllegalArgumentException("Неизвестный провайдер: " + provider);
+                };
+            } catch (Exception e) {
+                System.err.println("[ClanCheck] Попытка " + attempt + "/" + MAX_ATTEMPTS
+                        + " не удалась: " + e.getMessage());
+                last = new AiException(e.getMessage() == null ? e.toString() : e.getMessage(), e);
+                if (attempt < MAX_ATTEMPTS) {
+                    sleep(1000L * attempt);
+                    continue;
+                }
+                break;
+            }
+
+            try {
+                List<ViolationResult> parsed = parseViolations(rawResponse);
+                if (attempt > 1) {
+                    System.out.println("[ClanCheck] Ответ получен с попытки " + attempt);
+                }
+                return parsed;
+            } catch (AiException e) {
+                // Нечитаемый ответ — тоже повод повторить: модель могла оборвать JSON
+                System.err.println("[ClanCheck] Попытка " + attempt + "/" + MAX_ATTEMPTS
+                        + ": ответ не разобран — " + e.getMessage());
+                last = e;
+                if (attempt < MAX_ATTEMPTS) {
+                    sleep(1000L * attempt);
+                    continue;
+                }
+                break;
+            }
+        }
+        throw last != null ? last : new AiException("неизвестная ошибка");
     }
 
     private static String callGemini(String userMessage, String apiKey) throws Exception {
@@ -100,8 +137,9 @@ public class AiClient {
         contents.add(contentItem);
         requestBody.add("contents", contents);
         JsonObject genConfig = new JsonObject();
-        genConfig.addProperty("maxOutputTokens", 512);
+        genConfig.addProperty("maxOutputTokens", 1024);
         genConfig.addProperty("temperature", 0.0);
+        genConfig.addProperty("responseMimeType", "application/json");
         requestBody.add("generationConfig", genConfig);
 
         String response = post(url, requestBody.toString(), null, null);
@@ -115,11 +153,17 @@ public class AiClient {
     }
 
     private static String callOpenAiCompat(String userMessage, String apiKey,
-                                            String endpoint, String model) throws Exception {
+                                            String endpoint, String model,
+                                            boolean jsonMode) throws Exception {
         JsonObject requestBody = new JsonObject();
         requestBody.addProperty("model", model);
-        requestBody.addProperty("max_tokens", 512);
+        requestBody.addProperty("max_tokens", 1024);
         requestBody.addProperty("temperature", 0.0);
+        if (jsonMode) {
+            JsonObject responseFormat = new JsonObject();
+            responseFormat.addProperty("type", "json_object");
+            requestBody.add("response_format", responseFormat);
+        }
 
         JsonArray messages = new JsonArray();
         JsonObject systemMsg = new JsonObject();
@@ -145,52 +189,94 @@ public class AiClient {
 
     private static String post(String urlStr, String body,
                                 String extraHeader, String extraValue) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/json");
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(120000);
-        if (extraHeader != null) conn.setRequestProperty(extraHeader, extraValue);
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(body.getBytes(StandardCharsets.UTF_8));
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(urlStr))
+                .timeout(Duration.ofSeconds(120))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+
+        if (extraHeader != null && extraValue != null && !extraValue.isBlank()) {
+            builder.header(extraHeader, extraValue);
         }
-        int code = conn.getResponseCode();
-        InputStream is = (code == 200) ? conn.getInputStream() : conn.getErrorStream();
-        String response = new String(is.readAllBytes(), StandardCharsets.UTF_8);
-        if (code != 200) throw new IOException("HTTP " + code + ": " + response);
-        return response;
+
+        HttpResponse<String> response = HTTP_CLIENT.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        int code = response.statusCode();
+        String responseBody = response.body();
+        if (code != 200) {
+            throw new IOException("HTTP " + code + ": " + responseBody);
+        }
+        return responseBody;
     }
 
     private static List<ViolationResult> parseViolations(String text) throws AiException {
         String cleaned = text.replace("```json", "").replace("```", "").trim();
-        int start = cleaned.indexOf('[');
-        int end   = cleaned.lastIndexOf(']');
+
+        // Основной формат — объект {"violations": [...]}. Массив без обёртки
+        // тоже принимаем: модели его иногда возвращают вопреки инструкции.
+        List<JsonElement> items = null;
+        int objStart = cleaned.indexOf('{');
+        int objEnd   = cleaned.lastIndexOf('}');
+        if (objStart != -1 && objEnd > objStart) {
+            try {
+                JsonObject obj = JsonParser.parseString(cleaned.substring(objStart, objEnd + 1))
+                        .getAsJsonObject();
+                if (obj.has("violations") && obj.get("violations").isJsonArray()) {
+                    items = new ArrayList<>();
+                    for (JsonElement el : obj.getAsJsonArray("violations")) items.add(el);
+                }
+            } catch (Exception ignored) {
+                // Попробуем массив ниже
+            }
+        }
+        if (items == null) {
+            int arrStart = cleaned.indexOf('[');
+            int arrEnd   = cleaned.lastIndexOf(']');
+            if (arrStart != -1 && arrEnd > arrStart) {
+                try {
+                    items = new ArrayList<>();
+                    for (JsonElement el : JsonParser.parseString(cleaned.substring(arrStart, arrEnd + 1))
+                            .getAsJsonArray()) items.add(el);
+                } catch (Exception e) {
+                    items = null;
+                }
+            }
+        }
 
         // Нечитаемый ответ — это не «нарушений нет», иначе пачка уйдёт в проверенные зря
-        if (start == -1 || end == -1 || end <= start) {
-            throw new AiException("в ответе ИИ нет JSON-массива: " + preview(text));
+        if (items == null) {
+            throw new AiException("в ответе ИИ нет JSON: " + preview(text));
         }
 
-        try {
-            JsonArray arr = JsonParser.parseString(cleaned.substring(start, end + 1)).getAsJsonArray();
-            List<ViolationResult> results = new ArrayList<>();
-            for (JsonElement el : arr) {
-                if (!el.isJsonObject()) continue;
-                JsonObject obj = el.getAsJsonObject();
-                String name   = obj.has("name")   ? obj.get("name").getAsString()   : "";
-                String reason = obj.has("reason") ? obj.get("reason").getAsString() : "";
-                if (!name.isEmpty()) results.add(new ViolationResult(name, reason));
+        List<ViolationResult> results = new ArrayList<>();
+        for (JsonElement el : items) {
+            if (!el.isJsonObject()) continue;
+            JsonObject obj = el.getAsJsonObject();
+            String name   = obj.has("name")   && obj.get("name").isJsonPrimitive()
+                    ? obj.get("name").getAsString() : "";
+            String reason = obj.has("reason") && obj.get("reason").isJsonPrimitive()
+                    ? obj.get("reason").getAsString() : "";
+            int index = -1;
+            if (obj.has("index") && obj.get("index").isJsonPrimitive()) {
+                try { index = obj.get("index").getAsInt() - 1; } catch (Exception ignored) {}
             }
-            return results;
-        } catch (Exception e) {
-            throw new AiException("не удалось разобрать ответ ИИ: " + preview(text), e);
+            if (!name.isEmpty() || index >= 0) {
+                results.add(new ViolationResult(name, reason, index));
+            }
         }
+        return results;
     }
 
     private static String preview(String s) {
         String flat = s.replaceAll("\\s+", " ").trim();
         return flat.length() > 120 ? flat.substring(0, 120) + "…" : flat;
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** Проверка не состоялась: сеть, ключ, лимит или нечитаемый ответ модели. */
@@ -202,9 +288,34 @@ public class AiClient {
     public static class ViolationResult {
         public final String name;
         public final String reason;
-        public ViolationResult(String name, String reason) {
+        /** Позиция в отправленном списке (0-based) или -1, если ИИ её не назвал. */
+        public final int index;
+
+        public ViolationResult(String name, String reason, int index) {
             this.name   = name;
             this.reason = reason;
+            this.index  = index;
+        }
+
+        public String name() { return name; }
+        public String reason() { return reason; }
+        public int index() { return index; }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof ViolationResult that)) return false;
+            return index == that.index && Objects.equals(name, that.name) && Objects.equals(reason, that.reason);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(name, reason, index);
+        }
+
+        @Override
+        public String toString() {
+            return "ViolationResult[name=" + name + ", reason=" + reason + ", index=" + index + "]";
         }
     }
 }

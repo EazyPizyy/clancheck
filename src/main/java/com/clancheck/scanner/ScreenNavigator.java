@@ -1,0 +1,150 @@
+package com.clancheck.scanner;
+
+import com.clancheck.mixin.HandledScreenAccessor;
+import com.clancheck.util.TooltipRectHolder;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
+import net.minecraft.item.ItemStack;
+import net.minecraft.screen.GenericContainerScreenHandler;
+import org.lwjgl.glfw.GLFW;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Утилита навигации по инвентарю и расчета экранных координат.
+ */
+public final class ScreenNavigator {
+
+    public static final String CLAN_MENU_TITLE = "Список кланов";
+    public static final int FALLBACK_NEXT_PAGE_SLOT = 50;
+
+    private static final List<String> NEXT_PAGE_WORDS =
+            List.of("далее", "дальше", "следующая", "следующ", "next", "вперёд", "вперед", "»");
+    private static final List<String> BACK_PAGE_WORDS =
+            List.of("назад", "предыдущ", "back", "prev", "«");
+
+    private ScreenNavigator() {}
+
+    /**
+     * Проверяет, является ли открытое окно меню «Список кланов».
+     */
+    public static boolean isClanMenu(GenericContainerScreen screen) {
+        if (screen == null) return false;
+        String title = ClanItemParser.stripFormatting(screen.getTitle().getString()).trim();
+        return title.equalsIgnoreCase(CLAN_MENU_TITLE);
+    }
+
+    /**
+     * Координата X верхнего левого угла слота в координатах GUI.
+     */
+    public static int getSlotX(int guiX, int slotIndex) {
+        return guiX + 8 + (slotIndex % 9) * 18;
+    }
+
+    /**
+     * Координата Y верхнего левого угла слота в координатах GUI.
+     */
+    public static int getSlotY(int guiY, int slotIndex) {
+        return guiY + 18 + (slotIndex / 9) * 18;
+    }
+
+    /**
+     * Координата X центра слота в координатах GUI.
+     */
+    public static int getSlotCenterX(int guiX, int slotIndex) {
+        return getSlotX(guiX, slotIndex) + 9;
+    }
+
+    /**
+     * Координата Y центра слота в координатах GUI.
+     */
+    public static int getSlotCenterY(int guiY, int slotIndex) {
+        return getSlotY(guiY, slotIndex) + 9;
+    }
+
+    /**
+     * Ищет кнопку перехода на следующую страницу по названию предмета.
+     *
+     * @return индекс слота или -1, если кнопки нет
+     */
+    public static int findNextPageSlot(MinecraftClient client, GenericContainerScreen screen) {
+        CompletableFuture<Integer> future = new CompletableFuture<>();
+        client.execute(() -> {
+            try {
+                future.complete(findNextPageSlotOnClient(screen));
+            } catch (Exception e) {
+                future.complete(-1);
+            }
+        });
+        try {
+            return future.get(3, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private static int findNextPageSlotOnClient(GenericContainerScreen screen) {
+        GenericContainerScreenHandler handler = screen.getScreenHandler();
+        int containerSlots = handler.getRows() * 9;
+
+        for (int i = 0; i < containerSlots; i++) {
+            ItemStack stack = handler.slots.get(i).getStack();
+            if (stack.isEmpty() || !stack.hasCustomName()) continue;
+            String name = ClanItemParser.stripFormatting(stack.getName().getString()).toLowerCase().trim();
+            if (name.isBlank()) continue;
+            if (containsAny(name, BACK_PAGE_WORDS)) continue;
+            if (containsAny(name, NEXT_PAGE_WORDS)) return i;
+        }
+
+        // Фолбэк: прежний слот 50, если там вообще что-то лежит
+        if (containerSlots > FALLBACK_NEXT_PAGE_SLOT
+                && !handler.slots.get(FALLBACK_NEXT_PAGE_SLOT).getStack().isEmpty()) {
+            return FALLBACK_NEXT_PAGE_SLOT;
+        }
+        return -1;
+    }
+
+    private static boolean containsAny(String haystack, List<String> needles) {
+        for (String n : needles) {
+            if (haystack.contains(n)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Наведение курсора мыши на слот и сброс рамки тултипа.
+     */
+    public static void hoverSlot(MinecraftClient client, GenericContainerScreen screen, int slotIndex) {
+        client.execute(() -> {
+            try {
+                TooltipRectHolder.clear();
+                HandledScreenAccessor accessor = (HandledScreenAccessor) screen;
+                int slotScreenX = getSlotCenterX(accessor.getX(), slotIndex);
+                int slotScreenY = getSlotCenterY(accessor.getY(), slotIndex);
+
+                double scale = client.getWindow().getScaleFactor();
+                long handle = client.getWindow().getHandle();
+                GLFW.glfwSetCursorPos(handle, slotScreenX * scale, slotScreenY * scale);
+            } catch (Exception e) {
+                System.err.println("[ClanCheck] Ошибка перемещения курсора: " + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Клик по слоту в инвентаре на клиентском потоке.
+     */
+    public static void clickSlot(MinecraftClient client, GenericContainerScreen screen, int slot) {
+        client.execute(() -> {
+            GenericContainerScreenHandler handler = screen.getScreenHandler();
+            if (slot < handler.slots.size() && client.interactionManager != null && client.player != null) {
+                client.interactionManager.clickSlot(
+                        handler.syncId, slot, 0,
+                        net.minecraft.screen.slot.SlotActionType.PICKUP,
+                        client.player);
+            }
+        });
+    }
+}

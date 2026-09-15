@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.*;
+import java.nio.file.Files;
 import java.nio.file.Path;
 
 public class ClanCheckConfig {
@@ -20,6 +21,13 @@ public class ClanCheckConfig {
     public String aiApiKey    = "";   // пусто для ollama
     public String ollamaModel = "qwen2.5:7b"; // модель для ollama
 
+    /** Сколько названий уходит в ИИ одним запросом. На странице 21 клан —
+     *  дефолт тоже 21, чтобы страница уходила целиком. */
+    public int batchSize = 21;
+
+    /** Отладочные сообщения в чате: /clancheck debug */
+    public boolean debug = false;
+
     // ImgBB
     public String imgbbApiKey = "";
 
@@ -30,19 +38,28 @@ public class ClanCheckConfig {
      */
     public int cropKeepDays = 14;
 
+    /** Помнить результаты ИИ между сканами: повторный прогон по тому же
+     *  списку не тратит запросы. */
+    public boolean useCache = true;
+
+    /** Сколько дней жить записям кэша. */
+    public int cacheKeepDays = 7;
+
     public static ClanCheckConfig getInstance() {
         if (instance == null) load();
         return instance;
     }
 
-    public static void load() {
-        if (CONFIG_PATH.toFile().exists()) {
-            try (Reader reader = new FileReader(CONFIG_PATH.toFile())) {
+    public static synchronized void load() {
+        if (Files.exists(CONFIG_PATH)) {
+            try (Reader reader = Files.newBufferedReader(CONFIG_PATH, java.nio.charset.StandardCharsets.UTF_8)) {
                 instance = GSON.fromJson(reader, ClanCheckConfig.class);
                 if (instance == null) instance = new ClanCheckConfig();
-                // Дефолт для ollamaModel если null
+                // Дефолты для полей, которых не было в старом конфиге
                 if (instance.ollamaModel == null || instance.ollamaModel.isBlank())
                     instance.ollamaModel = "qwen2.5:7b";
+                if (instance.batchSize <= 0) instance.batchSize = 21;
+                if (instance.cacheKeepDays <= 0) instance.cacheKeepDays = 7;
             } catch (Exception e) {
                 instance = new ClanCheckConfig();
             }
@@ -52,11 +69,16 @@ public class ClanCheckConfig {
         }
     }
 
-    public static void save() {
-        try (Writer writer = new FileWriter(CONFIG_PATH.toFile())) {
-            GSON.toJson(instance, writer);
+    public static synchronized void save() {
+        try {
+            if (CONFIG_PATH.getParent() != null) {
+                Files.createDirectories(CONFIG_PATH.getParent());
+            }
+            try (Writer writer = Files.newBufferedWriter(CONFIG_PATH, java.nio.charset.StandardCharsets.UTF_8)) {
+                GSON.toJson(instance, writer);
+            }
         } catch (Exception e) {
-            e.printStackTrace();
+            System.err.println("[ClanCheck] Ошибка сохранения конфига: " + e.getMessage());
         }
     }
 }

@@ -3,65 +3,75 @@ package com.clancheck;
 import com.clancheck.api.AiClient;
 import com.clancheck.api.ImgBBApi;
 import com.clancheck.config.ClanCheckConfig;
-import com.clancheck.util.TooltipRectHolder;
+import com.clancheck.mixin.HandledScreenAccessor;
+import com.clancheck.scanner.ClanEntry;
+import com.clancheck.scanner.ClanItemParser;
+import com.clancheck.scanner.ScreenNavigator;
+import com.clancheck.scanner.ScreenshotService;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
-import net.minecraft.client.texture.NativeImage;
-import net.minecraft.client.util.ScreenshotRecorder;
-import net.minecraft.item.ItemStack;
-import net.minecraft.item.Items;
-import net.minecraft.nbt.NbtCompound;
-import net.minecraft.nbt.NbtList;
-import net.minecraft.screen.GenericContainerScreenHandler;
-import net.minecraft.screen.slot.Slot;
-import net.minecraft.text.Text;
 
-import javax.imageio.ImageIO;
-import java.awt.Graphics2D;
-import java.awt.image.BufferedImage;
 import java.io.File;
+import java.nio.file.Path;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Главный контроллер сканирования кланов.
+ * Управляет жизненным циклом сессии, координацией проверок, статистикой и асинхронными очередями.
+ */
 public class ClanScanner {
 
-    private static final int NEXT_PAGE_SLOT = 50;
-    private static final int BATCH_SIZE = 20;
+    private static final int SAME_PAGE_LIMIT = 2;
+    private static final long PAGE_CHANGE_TIMEOUT_MS = 5000;
+    private static final long TOOLTIP_TIMEOUT_MS = 2000;
+    private static final long FIRST_PAGE_WAIT_MS = 5000;
+    private static final long UPLOAD_DRAIN_MS = 30_000;
+    private static final int MAX_AI_FAILS = 5;
+    private static final int MAX_UPLOAD_FAILS = 3;
 
-    /** Рамка тултипа — ровно 4px с каждой стороны, см. TooltipBackgroundRenderer.render. */
-    private static final int TOOLTIP_FRAME = 4;
-    /** Одинаковый запас вокруг рамки, чтобы кроп был симметричным. */
-    private static final int CROP_MARGIN = 4;
-    /** Сколько раз подряд страница может прийти той же, прежде чем считаем список законченным. */
-    private static final int SAME_PAGE_LIMIT = 3;
-
-    // Паттерны для парсинга создателя
-    private static final List<Pattern> CREATOR_PATTERNS = List.of(
-            Pattern.compile("Создатель:\\s*(\\S+)"),
-            Pattern.compile("Creator:\\s*(\\S+)"),
-            Pattern.compile("Владелец:\\s*(\\S+)"),
-            Pattern.compile("Owner:\\s*(\\S+)")
-    );
+    private static final String KEEPS_CROPS =
+            "Кропы остаются в папке логов и пишутся в лог — аудитор проверит их без ссылок.";
 
     private static volatile boolean running = false;
     private static volatile int sessionId = 0;
-    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
-    private static final Set<String> checkedClans = new HashSet<>();
 
-    /** Причина, по которой загрузки выключены; пока не null — в этом скане не пробуем. */
+    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "ClanCheck-Scan");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /** Отдельный поток для загрузки скриншотов: скан не блокируется на время сетевого запроса. */
+    private static final ExecutorService UPLOAD_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "ClanCheck-Upload");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final AtomicInteger pendingUploads = new AtomicInteger();
     private static volatile String uploadsOffReason = null;
-    /** Сколько отказов подряд. Один отказ ничего не значит — бывает на конкретный файл. */
     private static volatile int uploadFailStreak = 0;
-    private static final int MAX_UPLOAD_FAILS = 3;
-    private static final String KEEPS_CROPS =
-            "Кропы остаются в screenshots и пишутся в лог — аудитор проверит их без ссылок.";
+
+    /** Проверенные в рамках текущего скана названия кланов. */
+    private static final Set<String> checkedThisScan = ConcurrentHashMap.newKeySet();
+
+    // ── Прогресс для HUD ─────────────────────────────────────────────────────
+    private static volatile String status = "";
+    private static volatile int pagesScanned = 0;
+    private static volatile int clansChecked = 0;
+    private static volatile int violationsFound = 0;
+    private static volatile long scanStartMs = 0;
+    private static final Set<Integer> violatorSlots = ConcurrentHashMap.newKeySet();
 
     public static boolean isRunning() { return running; }
+    public static String getStatus() { return status; }
+    public static int getPagesScanned() { return pagesScanned; }
+    public static int getClansChecked() { return clansChecked; }
+    public static int getViolationsFound() { return violationsFound; }
+    public static long getScanStartMs() { return scanStartMs; }
+    public static boolean isViolatorSlot(int slotIndex) { return violatorSlots.contains(slotIndex); }
 
     public static void toggle() {
         if (running) stop(); else start();
@@ -74,9 +84,8 @@ public class ClanScanner {
             sendMessage("§cОткрой меню «Список кланов» перед запуском!");
             return;
         }
-        String title = screen.getTitle().getString();
-        if (!title.equals("Список кланов")) {
-            sendMessage("§cЭто не меню кланов! Заголовок: §f" + title);
+        if (!ScreenNavigator.isClanMenu(screen)) {
+            sendMessage("§cЭто не меню кланов! Заголовок: §f" + screen.getTitle().getString());
             return;
         }
 
@@ -92,14 +101,33 @@ public class ClanScanner {
         }
 
         running = true;
-        checkedClans.clear();
-        uploadsOffReason = null;   // новый скан — новая попытка, хостинг мог подняться
+        uploadsOffReason = null;
         uploadFailStreak = 0;
+        checkedThisScan.clear();
+        violatorSlots.clear();
+        pagesScanned = 0;
+        clansChecked = 0;
+        violationsFound = 0;
+        scanStartMs = System.currentTimeMillis();
+        status = "Запуск...";
 
         int pruned = LogManager.pruneCrops(cfg.cropKeepDays);
         if (pruned > 0)
             sendMessage("§7Убрал " + pruned + " кропов старше " + cfg.cropKeepDays + " дней.");
+
+        Path logFile = LogManager.startNewLog();
+        if (logFile != null)
+            sendMessage("§7Лог скана: §f" + logFile.getFileName());
+
+        ScanCache.load();
+        int prunedCache = ScanCache.pruneOlderThanDays(cfg.cacheKeepDays);
+        if (prunedCache > 0)
+            sendMessage("§7Убрал " + prunedCache + " старых записей кэша.");
+        if (cfg.useCache && ScanCache.size() > 0)
+            sendMessage("§7Кэш: §f" + ScanCache.size() + " §7кланов — повторные не пойдут в ИИ.");
+
         sendMessage("§aClanCheck запущен!");
+        ChatUtil.toast("ClanCheck", "Сканирование запущено");
         int mySession = ++sessionId;
         EXECUTOR.submit(() -> scanLoop(mySession));
     }
@@ -108,267 +136,361 @@ public class ClanScanner {
         if (!running) return;
         running = false;
         sessionId++;
+        status = "Остановлен";
         sendMessage("§eClanCheck остановлен.");
+
+        if (scanStartMs > 0) {
+            long elapsed = Math.max(1, System.currentTimeMillis() - scanStartMs) / 1000;
+            String summary = "Успел проверить: §f" + clansChecked + " §7кланов, нарушений: §f"
+                    + violationsFound + " §7за §f" + elapsed / 60 + ":" + String.format("%02d", elapsed % 60);
+            sendMessage("§7" + summary);
+            LogManager.logSummary("Скан остановлен вручную — кланов: " + clansChecked
+                    + ", нарушений: " + violationsFound);
+        }
     }
+
+    // ── Основной цикл ────────────────────────────────────────────────────────
 
     private static void scanLoop(int mySession) {
         MinecraftClient client = MinecraftClient.getInstance();
-        Set<String> prevPageKeys = null;
-        int samePageCount = 0;
+        int cacheHits = 0;
 
-        while (running && sessionId == mySession) {
-            if (!(client.currentScreen instanceof GenericContainerScreen screen)) {
+        try {
+            List<ClanEntry> entries = waitForFirstPage(client, mySession);
+            if (entries == null) return;
+
+            while (running && sessionId == mySession) {
+                if (!(client.currentScreen instanceof GenericContainerScreen screen)) {
+                    running = false;
+                    sendMessage("§eClanCheck остановлен: меню закрыто.");
+                    return;
+                }
+
+                debug("Найдено кланов на странице: " + entries.size());
+                pagesScanned++;
+                cacheHits += processPage(client, screen, entries, mySession);
+
+                if (!running || sessionId != mySession) return;
+
+                entries = flipToNextPage(client, screen, entries, mySession);
+                if (entries == null) return;
+            }
+        } finally {
+            finishScan(cacheHits, mySession);
+        }
+    }
+
+    private static List<ClanEntry> waitForFirstPage(MinecraftClient client, int mySession) {
+        if (!(client.currentScreen instanceof GenericContainerScreen screen)) {
+            running = false;
+            sendMessage("§eClanCheck остановлен: меню закрыто.");
+            return null;
+        }
+        long deadline = System.currentTimeMillis() + FIRST_PAGE_WAIT_MS;
+        List<ClanEntry> entries = extractClanEntriesSafely(client, screen);
+        while (entries.isEmpty() && System.currentTimeMillis() < deadline
+                && running && sessionId == mySession) {
+            status = "Жду первую страницу...";
+            sleep(200);
+            if (!(client.currentScreen instanceof GenericContainerScreen s)) {
                 running = false;
                 sendMessage("§eClanCheck остановлен: меню закрыто.");
-                break;
+                return null;
+            }
+            entries = extractClanEntriesSafely(client, s);
+        }
+        if (entries.isEmpty()) {
+            running = false;
+            sendMessage("§cКланов в меню не нашлось — останавливаюсь.");
+            return null;
+        }
+        return entries;
+    }
+
+    private static List<ClanEntry> flipToNextPage(MinecraftClient client, GenericContainerScreen screen,
+                                                  List<ClanEntry> current, int mySession) {
+        Set<String> oldKeys = pageKeys(current);
+
+        for (int attempt = 1; attempt <= SAME_PAGE_LIMIT; attempt++) {
+            if (!running || sessionId != mySession) return null;
+            if (!(client.currentScreen instanceof GenericContainerScreen)) {
+                running = false;
+                sendMessage("§eClanCheck остановлен: меню закрыто.");
+                return null;
             }
 
-            List<ClanEntry> entries = extractClanEntries(screen);
-            sendMessage("§7[DEBUG] Найдено кланов на странице: §f" + entries.size());
-
-            if (entries.isEmpty()) {
-                sendMessage("§e[DEBUG] Кланов не найдено, жду...");
-                sleep(1000);
-                continue;
+            int nextSlot = ScreenNavigator.findNextPageSlot(client, screen);
+            if (nextSlot == -1) {
+                sendMessage("§aСписок кланов закончился — сканирование завершено.");
+                running = false;
+                return null;
             }
 
-            Set<String> pageKeys = new LinkedHashSet<>();
-            for (ClanEntry e : entries) pageKeys.add(e.clanName.toLowerCase());
+            status = "Листаю страницу...";
+            ScreenNavigator.clickSlot(client, screen, nextSlot);
 
-            // Страница не сменилась после листания — список кончился. Даём серверу
-            // несколько попыток, чтобы не спутать медленный ответ с концом списка.
-            if (pageKeys.equals(prevPageKeys)) {
-                if (++samePageCount >= SAME_PAGE_LIMIT) {
-                    sendMessage("§aСписок кланов закончился — сканирование завершено.");
-                    running = false;
-                    break;
+            long deadline = System.currentTimeMillis() + PAGE_CHANGE_TIMEOUT_MS;
+            while (System.currentTimeMillis() < deadline && running && sessionId == mySession) {
+                List<ClanEntry> next = extractClanEntriesSafely(client, screen);
+                if (!next.isEmpty() && !pageKeys(next).equals(oldKeys)) {
+                    violatorSlots.clear();
+                    return next;
                 }
-                sendMessage("§7Страница не сменилась, жду... §8("
-                        + samePageCount + "/" + SAME_PAGE_LIMIT + ")");
-                sleep(1000);
-                continue;
+                sleep(120);
             }
-            samePageCount = 0;
-            prevPageKeys  = pageKeys;
+            debug("Страница не сменилась (" + attempt + "/" + SAME_PAGE_LIMIT + ")");
+        }
 
-            // Отбираем непроверенные. Помечаем не здесь, а после успешного ответа ИИ —
-            // иначе упавший запрос навсегда съедает пачку.
-            List<ClanEntry> toCheck = new ArrayList<>();
-            Set<String> seenOnPage = new HashSet<>();
-            for (ClanEntry e : entries) {
-                String key = e.clanName.toLowerCase();
-                if (checkedClans.contains(key)) continue;
-                if (!seenOnPage.add(key)) continue;
-                toCheck.add(e);
-            }
+        sendMessage("§aСписок кланов закончился — сканирование завершено.");
+        running = false;
+        return null;
+    }
 
-            if (toCheck.isEmpty()) {
-                sendMessage("§7Все кланы на этой странице уже проверены, листаю...");
-            } else {
-                // Пакетная проверка
-                List<List<ClanEntry>> batches = partition(toCheck, BATCH_SIZE);
+    // ── Обработка страницы ───────────────────────────────────────────────────
 
-                for (List<ClanEntry> batch : batches) {
-                    if (!running || sessionId != mySession) break;
+    private static int processPage(MinecraftClient client, GenericContainerScreen screen,
+                                   List<ClanEntry> entries, int mySession) {
+        ClanCheckConfig cfg = ClanCheckConfig.getInstance();
+        int cacheHits = 0;
 
-                    List<String> names = batch.stream().map(e -> e.clanName).toList();
-                    sendMessage("§7Отправляю §f" + names.size() + " §7кланов на проверку...");
+        List<ClanEntry> toCheck = new ArrayList<>();
+        Set<String> seenOnPage = new HashSet<>();
+        for (ClanEntry e : entries) {
+            String key = e.clanName().toLowerCase();
+            if (checkedThisScan.contains(key) || !seenOnPage.add(key)) continue;
 
-                    List<AiClient.ViolationResult> violations;
-                    try {
-                        violations = AiClient.checkBatch(names);
-                    } catch (AiClient.AiException ex) {
-                        sendMessage("§cПроверка не удалась: §f" + ex.getMessage());
-                        sendMessage("§7Пачка не помечена проверенной — вернусь к ней позже.");
-                        sleep(2000);
-                        continue;
+            if (cfg.useCache) {
+                ScanCache.CachedEntry cached = ScanCache.get(key);
+                if (cached != null) {
+                    cacheHits++;
+                    clansChecked++;
+                    checkedThisScan.add(key);
+                    if (cached.violation()) {
+                        handleViolation(client, screen, e, cached.reason(), "кэш");
                     }
-
-                    // Ответ получен и разобран — только теперь пачка считается проверенной
-                    for (ClanEntry e : batch) checkedClans.add(e.clanName.toLowerCase());
-
-                    if (violations.isEmpty()) {
-                        sendMessage("§a✔ Нарушений не найдено.");
-                    } else {
-                        sendMessage("§c[!] Нарушений: §f" + violations.size());
-                    }
-
-                    for (AiClient.ViolationResult viol : violations) {
-                        if (!running || sessionId != mySession) break;
-
-                        ClanEntry entry = resolveEntry(batch, viol.name);
-
-                        if (entry == null) {
-                            // Не смогли однозначно сопоставить ответ ИИ со слотом.
-                            // Скринить наугад нельзя: попадёт чужой клан, а в логе
-                            // будет стоять это название — именно так и появлялись
-                            // записи «ник один, а на скрине другой клан».
-                            sendMessage("§e  [?] §f" + viol.name
-                                    + " §e— не нашёл этот клан в пачке однозначно, скрин не делаю");
-                            LogManager.logViolation(viol.name, "неизвестен",
-                                    "[слот не определён]", viol.reason, null);
-                            continue;
-                        }
-
-                        String clanName  = entry.clanName;   // то, что реально висит в слоте
-                        String creator   = entry.creator.isEmpty() ? "неизвестен" : entry.creator;
-                        int    slotIndex = entry.slotIndex;
-
-                        sendMessage("§c  [!] §f" + clanName + " §c(создатель: §f" + creator + "§c) — " + viol.reason);
-
-                        String screenshotUrl = "[скриншот не загружен]";
-                        String cropName = null;
-
-                        if (slotIndex >= 0) {
-                            // Вычисляем координаты слота (GUI-координаты, фолбэк для обрезки)
-                            var accessor = (com.clancheck.mixin.HandledScreenAccessor) screen;
-                            int col = slotIndex % 9;
-                            int row = slotIndex / 9;
-
-                            int slotX = accessor.getX() + 8 + col * 18 + 9;
-                            int slotY = accessor.getY() + 18 + row * 18 + 9;
-
-                            TooltipRectHolder.clear();
-                            hoverSlot(client, screen, slotIndex);
-                            sleep(450); // Костыльная задержка на рендер тултипа
-
-                            Capture cap = takeScreenshot(client);
-                            if (cap == null) {
-                                sendMessage("§e  Скриншот не создан!");
-                            } else {
-                                // Режем строго по тултипу того кадра, что попал на скриншот
-                                File cropped = cropScreenshot(cap.file(), cap.rect(), slotX, slotY);
-                                cropName = cropped.getName();
-                                screenshotUrl = cropped.getAbsolutePath();
-
-                                // Если загрузки уже выключены — молчим и не тратим по запросу
-                                // и по секунде на каждый из оставшихся кланов. Про причину
-                                // сказали один раз, когда она появилась.
-                                if (uploadsOffReason == null) {
-                                    sendMessage("§7  Загружаю на ImgBB...");
-                                    ImgBBApi.Result up = ImgBBApi.upload(cropped);
-
-                                    if (up.ok()) {
-                                        screenshotUrl = up.url();
-                                        uploadFailStreak = 0;
-                                        sendMessage("§a  Загружено: §f" + up.url());
-                                    } else if (up.kind() == ImgBBApi.Result.Kind.BAD_KEY) {
-                                        // Без годного ключа не заработает ни один файл.
-                                        uploadsOffReason = up.reason();
-                                        sendMessage("§c  ImgBB: §f" + up.reason());
-                                        sendMessage("§7  Загрузки выключены до конца скана. " + KEEPS_CROPS);
-                                    } else {
-                                        // Отказ бывает и на один конкретный файл: ImgBB так
-                                        // отвечает на картинку из своего чёрного списка, а
-                                        // соседние грузит как ни в чём не бывало. Поэтому
-                                        // сдаёмся только на серии подряд.
-                                        uploadFailStreak++;
-                                        sendMessage("§e  ImgBB не принял: §f" + up.reason());
-                                        if (uploadFailStreak >= MAX_UPLOAD_FAILS) {
-                                            uploadsOffReason = up.reason();
-                                            sendMessage("§c  " + MAX_UPLOAD_FAILS + " отказа подряд — "
-                                                    + "дальше в этом скане не пробую. " + KEEPS_CROPS);
-                                        }
-                                    }
-                                }
-                                // Локальный кроп не удаляем: ссылки на хостинге
-                                // умирают, и тогда сверять запись будет нечем.
-                            }
-                        }
-
-                        LogManager.logViolation(clanName, creator, screenshotUrl, viol.reason, cropName);
-                        sendMessage("§7  Записано в лог.");
-                    }
+                    continue;
                 }
             }
 
+            if (ScanCache.quickCheck(e.clanName()) == ScanCache.LocalVerdict.VIOLATION) {
+                String reason = ScanCache.localReason(e.clanName());
+                if (cfg.useCache) ScanCache.put(e.clanName(), true, reason);
+                checkedThisScan.add(key);
+                clansChecked++;
+                handleViolation(client, screen, e, reason, "локальный фильтр");
+                continue;
+            }
+
+            toCheck.add(e);
+        }
+
+        if (toCheck.isEmpty()) {
+            sendMessage("§7Все кланы на этой странице уже проверены.");
+            return cacheHits;
+        }
+
+        int batchSize = Math.max(1, cfg.batchSize);
+        List<List<ClanEntry>> batches = partition(toCheck, batchSize);
+        int aiFails = 0;
+
+        for (int b = 0; b < batches.size(); b++) {
             if (!running || sessionId != mySession) break;
+            List<ClanEntry> batch = batches.get(b);
 
-            sendMessage("§7Переход на следующую страницу...");
-            clickSlot(client, screen, NEXT_PAGE_SLOT);
-            sleep(1000);
-        }
-    }
+            List<String> names = batch.stream().map(ClanEntry::clanName).toList();
+            status = "ИИ: пачка " + (b + 1) + "/" + batches.size();
+            sendMessage("§7Отправляю §f" + names.size() + " §7кланов на проверку...");
 
-    // ── Обрезка скриншота ────────────────────────────────────────────────────
-
-    private static File cropScreenshot(File original, TooltipRectHolder.TooltipRect rect,
-                                       int slotX, int slotY) {
-        try {
-            BufferedImage img = ImageIO.read(original);
-            if (img == null) {
-                sendMessage("§e  PNG не читается — залит полный кадр.");
-                return original;
+            List<AiClient.ViolationResult> violations;
+            try {
+                violations = AiClient.checkBatch(names);
+            } catch (AiClient.AiException ex) {
+                aiFails++;
+                sendMessage("§cПроверка не удалась: §f" + ex.getMessage());
+                if (aiFails >= MAX_AI_FAILS) {
+                    sendMessage("§c" + MAX_AI_FAILS + " неудач подряд — останавливаю скан.");
+                    running = false;
+                    return cacheHits;
+                }
+                sendMessage("§7Пачка не помечена проверенной — вернусь к ней позже.");
+                sleep(2000);
+                continue;
             }
-            int width  = img.getWidth();
-            int height = img.getHeight();
+            aiFails = 0;
 
-            // Точный множитель GUI→пиксели. Производный (width / getScaledWidth())
-            // занижен, потому что getScaledWidth() округляется вверх, и срезает правый край.
-            double scale = MinecraftClient.getInstance().getWindow().getScaleFactor();
+            for (int i = 0; i < batch.size(); i++) {
+                ClanEntry e = batch.get(i);
+                clansChecked++;
+                checkedThisScan.add(e.clanName().toLowerCase());
+                AiClient.ViolationResult mine = violationFor(violations, i, e.clanName());
+                if (cfg.useCache)
+                    ScanCache.put(e.clanName(), mine != null, mine != null ? mine.reason() : null);
+            }
 
-            int startX;
-            int startY;
-            int cropW;
-            int cropH;
-
-            if (rect != null && rect.width > 0 && rect.height > 0) {
-                // Одинаковый отступ со всех сторон: рамка тултипа + запас
-                int pad = TOOLTIP_FRAME + CROP_MARGIN;
-                startX = (int) Math.floor((rect.x - pad) * scale);
-                startY = (int) Math.floor((rect.y - pad) * scale);
-                cropW  = (int) Math.ceil((rect.x + rect.width  + pad) * scale) - startX;
-                cropH  = (int) Math.ceil((rect.y + rect.height + pad) * scale) - startY;
+            if (violations.isEmpty()) {
+                sendMessage("§a✔ Нарушений не найдено.");
             } else {
-                // Фолбэк: крупный кроп вокруг слота, если тултип не отрисовался
-                sendMessage("§e  Тултип не отрисовался — режу приблизительно по слоту.");
-                startX = (int) (slotX * scale) - 70;
-                startY = (int) (slotY * scale) - 400;
-                cropW = 520;
-                cropH = 620;
+                violationsFound += violations.size();
+                sendMessage("§c[!] Нарушений: §f" + violations.size());
             }
 
-            if (startX < 0) { cropW += startX; startX = 0; }
-            if (startY < 0) { cropH += startY; startY = 0; }
-            if (startX + cropW > width)  cropW = width  - startX;
-            if (startY + cropH > height) cropH = height - startY;
+            for (AiClient.ViolationResult viol : violations) {
+                if (!running || sessionId != mySession) break;
 
-            if (cropW <= 0 || cropH <= 0) {
-                sendMessage("§e  Кроп вышел за пределы кадра — залит полный кадр.");
-                return original;
+                ClanEntry entry = resolveEntry(batch, viol);
+
+                if (entry == null) {
+                    sendMessage("§e  [?] §f" + viol.name()
+                            + " §e— не нашёл этот клан в пачке однозначно, скрин не делаю");
+                    LogManager.logViolation(viol.name(), "неизвестен",
+                            "[слот не определён]", viol.reason(), null);
+                    continue;
+                }
+
+                handleViolation(client, screen, entry, viol.reason(), "ИИ");
             }
 
-            // Копия, а не getSubimage(): тот отдаёт view на растр оригинала со смещением
-            int type = img.getType() == BufferedImage.TYPE_CUSTOM
-                    ? BufferedImage.TYPE_INT_RGB
-                    : img.getType();
-            BufferedImage cropped = new BufferedImage(cropW, cropH, type);
-            Graphics2D g = cropped.createGraphics();
-            g.drawImage(img, 0, 0, cropW, cropH,
-                    startX, startY, startX + cropW, startY + cropH, null);
-            g.dispose();
+            if (cfg.useCache) ScanCache.saveIfDirty();
+        }
+        return cacheHits;
+    }
 
-            File croppedFile = new File(original.getParent(), "cropped_" + original.getName());
-            ImageIO.write(cropped, "png", croppedFile);
+    // ── Обработка нарушения ──────────────────────────────────────────────────
 
-            original.delete();
-            return croppedFile;
-        } catch (Exception e) {
-            System.err.println("[ClanCheck] Ошибка обрезки: " + e.getMessage());
-            sendMessage("§e  Ошибка обрезки — залит полный кадр: §f" + e.getMessage());
-            return original;
+    private static void handleViolation(MinecraftClient client, GenericContainerScreen screen,
+                                        ClanEntry entry, String reason, String source) {
+        String clanName  = entry.clanName();
+        String creator   = entry.creator().isEmpty() ? "неизвестен" : entry.creator();
+        int    slotIndex = entry.slotIndex();
+
+        sendMessage("§c  [!] §f" + clanName + " §c(создатель: §f" + creator + "§c) — " + reason
+                + " §8[" + source + "]");
+        ChatUtil.toast("Нарушение: " + clanName, reason);
+
+        if (slotIndex >= 0) violatorSlots.add(slotIndex);
+
+        String screenshotRef = "[скриншот не создан]";
+        String cropName = null;
+        String marker = null;
+
+        if (slotIndex >= 0) {
+            status = "Скриншот: " + clanName;
+            HandledScreenAccessor accessor = (HandledScreenAccessor) screen;
+            int slotX = ScreenNavigator.getSlotCenterX(accessor.getX(), slotIndex);
+            int slotY = ScreenNavigator.getSlotCenterY(accessor.getY(), slotIndex);
+
+            ScreenNavigator.hoverSlot(client, screen, slotIndex);
+            ScreenshotService.waitForTooltip(TOOLTIP_TIMEOUT_MS);
+
+            ScreenshotService.Capture cap = ScreenshotService.takeScreenshot(client);
+            if (cap == null) {
+                sendMessage("§e  Скриншот не создан!");
+            } else {
+                try {
+                    File cropped = ScreenshotService.saveCrop(cap, slotX, slotY, LogManager.getCropDir().toFile());
+                    if (cropped != null) {
+                        cropName = cropped.getName();
+                        if (uploadsOffReason == null) {
+                            marker = LogManager.newPendingMarker();
+                            screenshotRef = marker;
+                        } else {
+                            screenshotRef = cropped.getAbsolutePath();
+                        }
+                    }
+                } finally {
+                    cap.image().close();
+                }
+            }
+        }
+
+        LogManager.logViolation(clanName, creator, screenshotRef, reason, cropName);
+
+        if (marker != null) {
+            final String m = marker;
+            final File cropFile = new File(LogManager.getCropDir().toFile(), cropName);
+            final String clan = clanName;
+            pendingUploads.incrementAndGet();
+            UPLOAD_EXECUTOR.submit(() -> {
+                try {
+                    doUpload(m, cropFile, clan);
+                } finally {
+                    pendingUploads.decrementAndGet();
+                }
+            });
+        }
+
+        sendMessage("§7  Записано в лог.");
+    }
+
+    private static void doUpload(String marker, File crop, String clanName) {
+        if (uploadsOffReason != null) {
+            LogManager.resolveMarker(marker, "[не загружено: " + uploadsOffReason + "]");
+            return;
+        }
+        sendMessage("§7  Загружаю на ImgBB: §f" + clanName);
+        ImgBBApi.Result up = ImgBBApi.upload(crop);
+
+        if (up.ok()) {
+            uploadFailStreak = 0;
+            LogManager.resolveMarker(marker, up.url());
+            sendMessage("§a  [ImgBB] §f" + clanName + "§a: " + up.url());
+        } else if (up.kind() == ImgBBApi.Result.Kind.BAD_KEY) {
+            uploadsOffReason = up.reason();
+            LogManager.resolveMarker(marker, "[не загружено: ключ ImgBB]");
+            sendMessage("§c  ImgBB: §f" + up.reason());
+            sendMessage("§7  Загрузки выключены до конца скана. " + KEEPS_CROPS);
+        } else {
+            uploadFailStreak++;
+            LogManager.resolveMarker(marker, "[не загружено: ImgBB отказал]");
+            sendMessage("§e  ImgBB не принял: §f" + up.reason());
+            if (uploadFailStreak >= MAX_UPLOAD_FAILS) {
+                uploadsOffReason = up.reason();
+                sendMessage("§c  " + MAX_UPLOAD_FAILS + " отказа подряд — "
+                        + "дальше в этом скане не пробую. " + KEEPS_CROPS);
+            }
         }
     }
 
-    // ── Извлечение кланов ────────────────────────────────────────────────────
+    private static void finishScan(int cacheHits, int mySession) {
+        if (sessionId != mySession) return;
 
-    private static List<ClanEntry> extractClanEntries(GenericContainerScreen screen) {
-        MinecraftClient client = MinecraftClient.getInstance();
+        running = false;
+        status = "Завершён";
+
+        if (pendingUploads.get() > 0) {
+            status = "Жду загрузки ImgBB (" + pendingUploads.get() + ")...";
+            sendMessage("§7Жду завершения загрузок ImgBB...");
+            try {
+                CompletableFuture<Void> drain = new CompletableFuture<>();
+                UPLOAD_EXECUTOR.submit(() -> drain.complete(null));
+                drain.get(UPLOAD_DRAIN_MS, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+                sendMessage("§eЧасть загрузок не дождалась ответа — ссылки допишутся позже, "
+                        + "либо останутся локальные пути.");
+            }
+        }
+
+        if (ClanCheckConfig.getInstance().useCache) ScanCache.saveIfDirty();
+
+        long elapsed = Math.max(1, System.currentTimeMillis() - scanStartMs) / 1000;
+        String time = elapsed / 60 + ":" + String.format("%02d", elapsed % 60);
+        String summary = "Скан завершён за " + time
+                + " — страниц: " + pagesScanned
+                + ", кланов: " + clansChecked
+                + " (из кэша: " + cacheHits + ")"
+                + ", нарушений: " + violationsFound;
+        sendMessage("§a" + summary);
+        LogManager.logSummary(summary);
+        ChatUtil.toast("ClanCheck завершён",
+                "Кланов: " + clansChecked + ", нарушений: " + violationsFound);
+        status = "";
+    }
+
+    private static List<ClanEntry> extractClanEntriesSafely(MinecraftClient client, GenericContainerScreen screen) {
         CompletableFuture<List<ClanEntry>> future = new CompletableFuture<>();
-        // Читаем слоты на клиентском потоке — NBT/ItemStack не потокобезопасны
         client.execute(() -> {
             try {
-                future.complete(extractClanEntriesOnClient(screen));
+                future.complete(ClanItemParser.extractClanEntries(screen));
             } catch (Exception e) {
                 future.complete(List.of());
             }
@@ -381,209 +503,31 @@ public class ClanScanner {
         }
     }
 
-    private static List<ClanEntry> extractClanEntriesOnClient(GenericContainerScreen screen) {
-        List<ClanEntry> result = new ArrayList<>();
-        GenericContainerScreenHandler handler = screen.getScreenHandler();
-        int containerSlots = handler.getRows() * 9;
-
-        for (int i = 0; i < containerSlots; i++) {
-            Slot slot = handler.slots.get(i);
-            ItemStack stack = slot.getStack();
-            if (stack.isEmpty() || stack.getItem() != Items.PLAYER_HEAD) continue;
-
-            String displayName = stack.hasCustomName() ? stack.getName().getString() : null;
-            List<String> lore  = getLore(stack);
-
-            String clanName = parseClanName(displayName);
-            String creator  = parseCreator(lore, displayName);
-
-            if (clanName != null && !clanName.isEmpty()) {
-                if (creator == null || creator.isEmpty()) {
-                    creator = "неизвестен";
-                }
-                result.add(new ClanEntry(clanName, creator, i));
-            }
+    private static AiClient.ViolationResult violationFor(List<AiClient.ViolationResult> violations,
+                                                         int index, String clanName) {
+        AiClient.ViolationResult byName = null;
+        for (AiClient.ViolationResult v : violations) {
+            if (v.index() == index) return v;
+            if (byName == null && v.name() != null && v.name().equalsIgnoreCase(clanName)) byName = v;
         }
-        return result;
+        return byName;
     }
 
-    private static String parseClanName(String displayName) {
-        if (displayName == null || displayName.isBlank()) return null;
-        int pipeIdx = displayName.indexOf('|');
-        String name = (pipeIdx > 0) ? displayName.substring(0, pipeIdx).trim() : displayName.trim();
-        return name.isEmpty() ? null : name;
-    }
+    private static ClanEntry resolveEntry(List<ClanEntry> batch, AiClient.ViolationResult viol) {
+        if (viol.index() >= 0 && viol.index() < batch.size()) return batch.get(viol.index());
 
-    private static String parseCreator(List<String> lore, String displayName) {
-        for (String line : lore) {
-            for (Pattern p : CREATOR_PATTERNS) {
-                Matcher m = p.matcher(line);
-                if (m.find()) return m.group(1).trim();
-            }
-        }
-        if (displayName != null) {
-            for (Pattern p : CREATOR_PATTERNS) {
-                Matcher m = p.matcher(displayName);
-                if (m.find()) return m.group(1).trim();
-            }
-        }
-        return null;
-    }
-
-    private static List<String> getLore(ItemStack stack) {
-        List<String> lines = new ArrayList<>();
-        NbtCompound nbt = stack.getNbt();
-        if (nbt == null) return lines;
-
-        if (nbt.contains("display")) {
-            NbtCompound display = nbt.getCompound("display");
-            if (display.contains("Lore")) {
-                NbtList loreNbt = display.getList("Lore", 8);
-                for (int i = 0; i < loreNbt.size(); i++) {
-                    String raw = loreNbt.getString(i);
-                    try {
-                        Text text = Text.Serializer.fromJson(raw);
-                        if (text != null) {
-                            lines.add(text.getString());
-                            continue;
-                        }
-                    } catch (Exception ignored) {}
-                    lines.add(raw.replace("\"", "").trim());
-                }
-            }
-        }
-
-        if (nbt.contains("PublicBukkitValues")) {
-            NbtCompound pbv = nbt.getCompound("PublicBukkitValues");
-            for (String key : pbv.getKeys()) {
-                String val = pbv.getString(key);
-                if (!val.isEmpty()) lines.add(key + ": " + val);
-            }
-        }
-
-        return lines;
-    }
-
-    // ── Hover курсора на слот ────────────────────────────────────────────────
-
-    private static void hoverSlot(MinecraftClient client, GenericContainerScreen screen, int slotIndex) {
-        client.execute(() -> {
-            try {
-                var accessor = (com.clancheck.mixin.HandledScreenAccessor) screen;
-                int guiX = accessor.getX();
-                int guiY = accessor.getY();
-
-                int col = slotIndex % 9;
-                int row = slotIndex / 9;
-                int slotScreenX = guiX + 8  + col * 18 + 9;
-                int slotScreenY = guiY + 18 + row * 18 + 9;
-
-                double scale  = client.getWindow().getScaleFactor();
-                long   handle = client.getWindow().getHandle();
-                org.lwjgl.glfw.GLFW.glfwSetCursorPos(handle, slotScreenX * scale, slotScreenY * scale);
-            } catch (Exception e) {
-                System.err.println("[ClanCheck] Hover ошибка: " + e.getMessage());
-            }
-        });
-    }
-
-    // ── Скриншот ─────────────────────────────────────────────────────────────
-
-    /** Кадр и прямоугольник тултипа, снятые в одном и том же тике. */
-    private record Capture(File file, TooltipRectHolder.TooltipRect rect) {}
-
-    private static Capture takeScreenshot(MinecraftClient client) {
-        // Пишем сразу в свою папку, а не в screenshots: и полный кадр, и кроп рядом
-        // с ним — тогда обычные скриншоты игрока остаются нетронутыми. Кроп ложится
-        // туда же, потому что берёт папку у оригинала.
-        File dir = LogManager.getCropDir().toFile();
-        File target = new File(dir, "clancheck-" + System.currentTimeMillis() + ".png");
-
-        // Значение может быть null (тултип не отрисовался) — потому холдер, а не сам rect
-        CompletableFuture<Optional<TooltipRectHolder.TooltipRect>> done = new CompletableFuture<>();
-
-        // Пишем PNG сами и синхронно. ScreenshotRecorder.saveScreenshot отдаёт запись
-        // на IO-воркер, из-за чего файл успевает появиться пустым до конца записи,
-        // и ImageIO читает обрезок. Рект снимаем здесь же — он относится к этому кадру.
-        client.execute(() -> {
-            try (NativeImage image = ScreenshotRecorder.takeScreenshot(client.getFramebuffer())) {
-                Optional<TooltipRectHolder.TooltipRect> rect =
-                        Optional.ofNullable(TooltipRectHolder.getLastRect());
-                image.writeTo(target);
-                done.complete(rect);
-            } catch (Throwable t) {
-                done.completeExceptionally(t);
-            }
-        });
-
-        try {
-            return new Capture(target, done.get(5, TimeUnit.SECONDS).orElse(null));
-        } catch (Exception e) {
-            System.err.println("[ClanCheck] Ошибка скриншота: " + e.getMessage());
-            target.delete();
-            return null;
-        }
-    }
-
-    // ── Клик по слоту ────────────────────────────────────────────────────────
-
-    private static void clickSlot(MinecraftClient client, GenericContainerScreen screen, int slot) {
-        client.execute(() -> {
-            GenericContainerScreenHandler handler = screen.getScreenHandler();
-            if (slot < handler.slots.size()) {
-                client.interactionManager.clickSlot(
-                        handler.syncId, slot, 0,
-                        net.minecraft.screen.slot.SlotActionType.PICKUP,
-                        client.player);
-            }
-        });
-    }
-
-    // ── Утилиты ──────────────────────────────────────────────────────────────
-
-    private static <T> List<List<T>> partition(List<T> list, int size) {
-        List<List<T>> parts = new ArrayList<>();
-        for (int i = 0; i < list.size(); i += size)
-            parts.add(list.subList(i, Math.min(i + size, list.size())));
-        return parts;
-    }
-
-    private static void sendMessage(String msg) {
-        MinecraftClient client = MinecraftClient.getInstance();
-        client.execute(() -> {
-            if (client.player != null)
-                client.player.sendMessage(Text.literal(msg), false);
-        });
-    }
-
-    private static void sleep(long ms) {
-        try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
-    }
-
-    /**
-     * Ищет слот, о котором говорит ИИ. Возвращает null, если однозначного
-     * ответа нет — и это нормальный исход, а не повод угадать.
-     *
-     * <p>Раньше здесь был фази-матч по подстроке с выбором «ближайшего по длине».
-     * Он всегда что-то возвращал: на ответ ИИ «2» подходили все кланы, где есть
-     * двойка, и мод шёл наводиться на случайный из них. Скрин получался чужого
-     * клана, а в лог писалось название из ответа ИИ — ровно та ошибка, из-за
-     * которой логу нельзя было верить.
-     */
-    private static ClanEntry resolveEntry(List<ClanEntry> batch, String aiName) {
-        if (aiName == null || aiName.isBlank()) return null;
+        if (viol.name() == null || viol.name().isBlank()) return null;
 
         for (ClanEntry e : batch) {
-            if (e.clanName.equalsIgnoreCase(aiName)) return e;
+            if (e.clanName().equalsIgnoreCase(viol.name())) return e;
         }
-        // ИИ любит терять регистр, пробелы и подчёркивания. Такое совпадение
-        // принимаем, но только если кандидат ровно один.
-        ClanEntry only = onlyMatch(batch, e -> squash(e.clanName).equals(squash(aiName)));
+
+        ClanEntry only = onlyMatch(batch, e -> squash(e.clanName()).equals(squash(viol.name())));
         if (only != null) return only;
-        // Подстрока — последняя попытка и тоже лишь при единственном кандидате.
-        String needle = squash(aiName);
+
+        String needle = squash(viol.name());
         return onlyMatch(batch, e -> {
-            String hay = squash(e.clanName);
+            String hay = squash(e.clanName());
             return !needle.isEmpty() && !hay.isEmpty()
                     && (hay.contains(needle) || needle.contains(hay));
         });
@@ -593,13 +537,12 @@ public class ClanScanner {
         ClanEntry found = null;
         for (ClanEntry e : batch) {
             if (!p.test(e)) continue;
-            if (found != null) return null;   // неоднозначно
+            if (found != null) return null;
             found = e;
         }
         return found;
     }
 
-    /** Название -> вид без регистра и без разделителей, для сравнения. */
     private static String squash(String s) {
         StringBuilder sb = new StringBuilder(s.length());
         for (char c : s.toLowerCase().toCharArray()) {
@@ -608,15 +551,32 @@ public class ClanScanner {
         return sb.toString();
     }
 
-    public static class ClanEntry {
-        public final String clanName;
-        public final String creator;
-        public final int    slotIndex;
+    private static Set<String> pageKeys(List<ClanEntry> entries) {
+        Set<String> keys = new LinkedHashSet<>();
+        for (ClanEntry e : entries) keys.add(e.clanName().toLowerCase());
+        return keys;
+    }
 
-        ClanEntry(String clanName, String creator, int slotIndex) {
-            this.clanName  = clanName;
-            this.creator   = creator;
-            this.slotIndex = slotIndex;
+    private static <T> List<List<T>> partition(List<T> list, int size) {
+        List<List<T>> parts = new ArrayList<>();
+        for (int i = 0; i < list.size(); i += size)
+            parts.add(list.subList(i, Math.min(i + size, list.size())));
+        return parts;
+    }
+
+    static void sendMessage(String msg) {
+        ChatUtil.send(msg);
+    }
+
+    private static void debug(String msg) {
+        ChatUtil.debug(msg);
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 }
