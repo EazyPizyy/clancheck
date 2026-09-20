@@ -123,10 +123,10 @@ public final class ScreenshotService {
                 cropH  = (int) Math.ceil((rect.y + rect.height + pad) * scale) - startY;
             } else {
                 ChatUtil.send("§e  Тултип не отрисовался — режу приблизительно по слоту.");
-                startX = (int) (slotX * scale) - 70;
-                startY = (int) (slotY * scale) - 400;
-                cropW = 520;
-                cropH = 620;
+                startX = (int) ((slotX - 70) * scale);
+                startY = (int) ((slotY - 400) * scale);
+                cropW = (int) (520 * scale);
+                cropH = (int) (620 * scale);
             }
 
             if (startX < 0) { cropW += startX; startX = 0; }

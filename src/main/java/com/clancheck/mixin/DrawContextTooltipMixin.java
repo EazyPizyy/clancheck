@@ -33,10 +33,14 @@ public abstract class DrawContextTooltipMixin {
 
         int width = 0;
         int height = components.size() == 1 ? -2 : 0;
-        for (TooltipComponent component : components) {
+        for (int i = 0; i < components.size(); i++) {
+            TooltipComponent component = components.get(i);
             int w = component.getWidth(textRenderer);
             if (w > width) width = w;
             height += component.getHeight();
+            if (i == 0 && components.size() > 1) {
+                height += 2;
+            }
         }
 
         Vector2ic pos = positioner.getPosition(getScaledWindowWidth(), getScaledWindowHeight(), x, y, width, height);

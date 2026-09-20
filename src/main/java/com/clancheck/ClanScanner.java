@@ -191,20 +191,9 @@ public class ClanScanner {
             sendMessage("§eClanCheck остановлен: меню закрыто.");
             return null;
         }
-        long deadline = System.currentTimeMillis() + FIRST_PAGE_WAIT_MS;
-        List<ClanEntry> entries = extractClanEntriesSafely(client, screen);
-        while (entries.isEmpty() && System.currentTimeMillis() < deadline
-                && running && sessionId == mySession) {
-            status = "Жду первую страницу...";
-            sleep(200);
-            if (!(client.currentScreen instanceof GenericContainerScreen s)) {
-                running = false;
-                sendMessage("§eClanCheck остановлен: меню закрыто.");
-                return null;
-            }
-            entries = extractClanEntriesSafely(client, s);
-        }
-        if (entries.isEmpty()) {
+        status = "Жду первую страницу...";
+        List<ClanEntry> entries = waitForSettledEntries(client, screen, mySession, null, FIRST_PAGE_WAIT_MS);
+        if (entries == null || entries.isEmpty()) {
             running = false;
             sendMessage("§cКланов в меню не нашлось — останавливаюсь.");
             return null;
@@ -234,14 +223,10 @@ public class ClanScanner {
             status = "Листаю страницу...";
             ScreenNavigator.clickSlot(client, screen, nextSlot);
 
-            long deadline = System.currentTimeMillis() + PAGE_CHANGE_TIMEOUT_MS;
-            while (System.currentTimeMillis() < deadline && running && sessionId == mySession) {
-                List<ClanEntry> next = extractClanEntriesSafely(client, screen);
-                if (!next.isEmpty() && !pageKeys(next).equals(oldKeys)) {
-                    violatorSlots.clear();
-                    return next;
-                }
-                sleep(120);
+            List<ClanEntry> next = waitForSettledEntries(client, screen, mySession, oldKeys, PAGE_CHANGE_TIMEOUT_MS);
+            if (next != null && !next.isEmpty() && !pageKeys(next).equals(oldKeys)) {
+                violatorSlots.clear();
+                return next;
             }
             debug("Страница не сменилась (" + attempt + "/" + SAME_PAGE_LIMIT + ")");
         }
@@ -249,6 +234,43 @@ public class ClanScanner {
         sendMessage("§aСписок кланов закончился — сканирование завершено.");
         running = false;
         return null;
+    }
+
+    private static List<ClanEntry> waitForSettledEntries(MinecraftClient client, GenericContainerScreen screen, int mySession, Set<String> oldKeys, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        boolean startedChanging = (oldKeys == null);
+        Set<String> lastKeys = null;
+        int stableCount = 0;
+
+        while (System.currentTimeMillis() < deadline && running && sessionId == mySession) {
+            if (!(client.currentScreen instanceof GenericContainerScreen s)) {
+                return null;
+            }
+            List<ClanEntry> current = extractClanEntriesSafely(client, s);
+            Set<String> currentKeys = pageKeys(current);
+
+            if (!startedChanging) {
+                if (!current.isEmpty() && !currentKeys.equals(oldKeys)) {
+                    startedChanging = true;
+                    lastKeys = currentKeys;
+                    stableCount = 0;
+                }
+            } else {
+                if (!current.isEmpty()) {
+                    if (currentKeys.equals(lastKeys)) {
+                        stableCount++;
+                        if (stableCount >= 3) { // ~450ms стабильности
+                            return current;
+                        }
+                    } else {
+                        stableCount = 0;
+                        lastKeys = currentKeys;
+                    }
+                }
+            }
+            sleep(150);
+        }
+        return extractClanEntriesSafely(client, screen);
     }
 
     // ── Обработка страницы ───────────────────────────────────────────────────
