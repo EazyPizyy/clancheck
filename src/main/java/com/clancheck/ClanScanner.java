@@ -403,7 +403,9 @@ public class ClanScanner {
         if (slotIndex >= 0) {
             status = "Скриншот: " + clanName;
             ScreenNavigator.hoverSlot(client, screen, slotIndex);
-            ScreenshotService.waitForTooltip(client, screen, slotIndex, TOOLTIP_TIMEOUT_MS);
+            long tooltipTimeout = ScreenNavigator.isWindowIconified()
+                    ? TOOLTIP_TIMEOUT_MS * 2 : TOOLTIP_TIMEOUT_MS;
+            ScreenshotService.waitForTooltip(client, screen, slotIndex, tooltipTimeout);
 
             ScreenshotService.Capture cap = ScreenshotService.takeScreenshot(client);
             if (cap == null) {

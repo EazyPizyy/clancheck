@@ -72,29 +72,66 @@ public final class ScreenshotService {
 
     /**
      * Снимает текущий фреймбуфер на клиентском потоке.
+     * При свёрнутом окне делает до 3 попыток с задержкой, чтобы дождаться обновления FBO.
      */
     public static Capture takeScreenshot(MinecraftClient client) {
-        CompletableFuture<Capture> done = new CompletableFuture<>();
+        boolean iconified = ScreenNavigator.isWindowIconified();
+        int maxAttempts = iconified ? 3 : 1;
 
-        client.execute(() -> {
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            if (attempt > 0) sleep(250); // Ждём, пока FBO обновится
+
+            CompletableFuture<Capture> done = new CompletableFuture<>();
+            client.execute(() -> {
+                try {
+                    NativeImage image = ScreenshotRecorder.takeScreenshot(client.getFramebuffer());
+                    done.complete(new Capture(
+                            image,
+                            TooltipRectHolder.getLastRect(),
+                            client.getWindow().getScaleFactor()
+                    ));
+                } catch (Throwable t) {
+                    done.completeExceptionally(t);
+                }
+            });
+
             try {
-                NativeImage image = ScreenshotRecorder.takeScreenshot(client.getFramebuffer());
-                done.complete(new Capture(
-                        image,
-                        TooltipRectHolder.getLastRect(),
-                        client.getWindow().getScaleFactor()
-                ));
-            } catch (Throwable t) {
-                done.completeExceptionally(t);
+                Capture cap = done.get(5, TimeUnit.SECONDS);
+                if (cap != null && cap.image() != null) {
+                    // Если кадр чёрный и есть ещё попытки — повторить
+                    if (attempt < maxAttempts - 1 && isBlankFrame(cap.image())) {
+                        cap.image().close();
+                        continue;
+                    }
+                    return cap;
+                }
+            } catch (Exception e) {
+                System.err.println("[ClanCheck] Ошибка создания скриншота (попытка "
+                        + (attempt + 1) + "): " + e.getMessage());
             }
-        });
-
-        try {
-            return done.get(5, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            System.err.println("[ClanCheck] Ошибка создания скриншота: " + e.getMessage());
-            return null;
         }
+        return null;
+    }
+
+    /**
+     * Проверяет, является ли кадр полностью чёрным (пустой / необновлённый FBO).
+     * Сэмплирует 10 точек по горизонтали в середине кадра.
+     */
+    private static boolean isBlankFrame(NativeImage image) {
+        if (image.getWidth() <= 0 || image.getHeight() <= 0) return true;
+        int sampleCount = 10;
+        int nonBlackCount = 0;
+        for (int i = 0; i < sampleCount; i++) {
+            int x = (image.getWidth() * (i + 1)) / (sampleCount + 1);
+            int y = image.getHeight() / 2;
+            int pixel = image.getColor(x, y);
+            // NativeImage формат ABGR
+            int r = (pixel)       & 0xFF;
+            int g = (pixel >> 8)  & 0xFF;
+            int b = (pixel >> 16) & 0xFF;
+            if (r > 5 || g > 5 || b > 5) nonBlackCount++;
+        }
+        return nonBlackCount == 0;
     }
 
     /**

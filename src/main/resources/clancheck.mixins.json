@@ -5,7 +5,9 @@
   "client": [
     "HandledScreenMixin",
     "HandledScreenAccessor",
-    "DrawContextTooltipMixin"
+    "DrawContextTooltipMixin",
+    "WindowFocusMixin",
+    "MouseAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

@@ -1,6 +1,7 @@
 package com.clancheck.scanner;
 
 import com.clancheck.mixin.HandledScreenAccessor;
+import com.clancheck.mixin.MouseAccessor;
 import com.clancheck.util.TooltipRectHolder;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
@@ -153,6 +154,7 @@ public final class ScreenNavigator {
 
     /**
      * Наведение курсора мыши на слот и сброс рамки тултипа.
+     * Использует двойной подход: GLFW cursor (для фокуса) + программный Mouse.x/y (для фона).
      */
     public static void hoverSlot(MinecraftClient client, GenericContainerScreen screen, int slotIndex) {
         CompletableFuture<Void> done = new CompletableFuture<>();
@@ -163,8 +165,18 @@ public final class ScreenNavigator {
                 int slotScreenY = getSlotCenterY(screen, slotIndex);
 
                 double scale = client.getWindow().getScaleFactor();
+                double rawX = slotScreenX * scale;
+                double rawY = slotScreenY * scale;
+
+                // 1. Физический курсор (работает когда окно в фокусе)
                 long handle = client.getWindow().getHandle();
-                GLFW.glfwSetCursorPos(handle, slotScreenX * scale, slotScreenY * scale);
+                GLFW.glfwSetCursorPos(handle, rawX, rawY);
+
+                // 2. Программная позиция мыши — работает всегда, даже в фоне.
+                //    Без этого HandledScreen.render() не обновит focusedSlot
+                //    при потере фокуса (GLFW не шлёт события курсора).
+                ((MouseAccessor) client.mouse).setX(rawX);
+                ((MouseAccessor) client.mouse).setY(rawY);
             } catch (Exception e) {
                 System.err.println("[ClanCheck] Ошибка перемещения курсора: " + e.getMessage());
             } finally {
@@ -189,5 +201,14 @@ public final class ScreenNavigator {
                         client.player);
             }
         });
+    }
+
+    /**
+     * Проверяет, свёрнуто ли окно Minecraft (iconified / minimized).
+     * При свёрнутом окне FBO может не обновляться, таймауты увеличиваются.
+     */
+    public static boolean isWindowIconified() {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        return GLFW.glfwGetWindowAttrib(mc.getWindow().getHandle(), GLFW.GLFW_ICONIFIED) == GLFW.GLFW_TRUE;
     }
 }
