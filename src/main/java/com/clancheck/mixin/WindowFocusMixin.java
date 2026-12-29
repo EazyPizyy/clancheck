@@ -24,13 +24,21 @@ public abstract class WindowFocusMixin {
     @Shadow
     public abstract boolean isWindowFocused();
 
+    @Shadow
+    private volatile boolean windowFocused;
+
     /**
      * Не ставить игру на паузу при потере фокуса, если идёт скан.
      * Без этого Minecraft вызывает openPauseMenu() / останавливает тики.
+     *
+     * Важно: обновляем windowFocused вручную перед cancel(),
+     * иначе isWindowFocused() останется true и getFramerateLimit()
+     * не поднимет FPS-лимит при потере фокуса.
      */
     @Inject(method = "onWindowFocusChanged", at = @At("HEAD"), cancellable = true)
     private void clancheck$preventPauseOnFocusLost(boolean focused, CallbackInfo ci) {
         if (!focused && ClanScanner.isRunning()) {
+            this.windowFocused = false;
             ci.cancel();
         }
     }
